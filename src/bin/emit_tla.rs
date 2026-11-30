@@ -1,6 +1,6 @@
 //! Derives a TLA+ specification of this parser's operator-precedence machine
 //! directly from the tables in `ops.rs`, and prints it to stdout.
-use tlaplus_parser::ops::{Row, INFIX, POSTFIX, PREFIX};
+use rusted_tlaplus_parser::ops::{Row, INFIX, POSTFIX, PREFIX};
 
 fn s(x: &str) -> String {
     format!("\"{}\"", x.replace('\\', "\\\\").replace('"', "\\\""))

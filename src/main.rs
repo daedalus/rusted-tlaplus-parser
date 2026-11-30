@@ -1,5 +1,5 @@
 use std::io::Read;
-use tlaplus_parser::{parse_module, Unit};
+use rusted_tlaplus_parser::{parse_module, Unit};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

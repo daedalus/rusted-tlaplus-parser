@@ -1,6 +1,6 @@
 //! Prints the tree shape of the body of `Def` as nested parentheses (leaves are `a`),
 //! for comparison with SANY's XML export. Prints UNSUPPORTED for constructs not compared.
-use tlaplus_parser::{parse_module, Expr, Unit};
+use rusted_tlaplus_parser::{parse_module, Expr, Unit};
 
 fn shape(e: &Expr) -> Option<String> {
     let node = |kids: Vec<Option<String>>| -> Option<String> {
