@@ -1,0 +1,7 @@
+[package]
+name = "tlaplus-parser"
+version = "0.1.0"
+edition = "2021"
+description = "A dependency-free TLA+ parser (Lamport's Specifying Systems grammar, ch. 15)"
+
+[dependencies]

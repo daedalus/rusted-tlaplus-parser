@@ -1,0 +1,37 @@
+use std::io::Read;
+use tlaplus_parser::{parse_module, Unit};
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    let Some(path) = args.iter().find(|a| !a.starts_with("--") || *a == "-") else {
+        eprintln!("usage: tlaplus-parser [--ast|--fmt] <file.tla | ->");
+        std::process::exit(2);
+    };
+    let mut src = String::new();
+    let res = if path == "-" {
+        std::io::stdin().read_to_string(&mut src).map(|_| ())
+    } else {
+        std::fs::read_to_string(path).map(|s| src = s)
+    };
+    if let Err(e) = res {
+        eprintln!("{path}: {e}");
+        std::process::exit(2);
+    }
+    match parse_module(&src) {
+        Ok(m) => {
+            if flag("--ast") {
+                println!("{m:#?}");
+            } else if flag("--fmt") {
+                println!("{m}");
+            } else {
+                let defs = m.units.iter().filter(|u| matches!(u, Unit::OpDef { .. } | Unit::FnDef { .. })).count();
+                println!("OK: module {} ({} units, {} definitions)", m.name, m.units.len(), defs);
+            }
+        }
+        Err(e) => {
+            eprintln!("{path}:{e}");
+            std::process::exit(1);
+        }
+    }
+}

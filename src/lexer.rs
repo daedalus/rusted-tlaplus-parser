@@ -1,0 +1,307 @@
+//! Lexer for TLA+ (ASCII syntax). Positions: line is 1-based, col is 0-based.
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tok {
+    Ident(String),
+    Number(String),
+    Str(String),
+    Kw(&'static str),
+    Sym(String),
+    /// Run of 4+ dashes (module header/separator line).
+    Sep,
+    /// Run of 4+ equals signs (module end).
+    End,
+    Error(String),
+    Eof,
+}
+
+#[derive(Debug, Clone)]
+pub struct Token {
+    pub tok: Tok,
+    pub line: usize,
+    pub col: usize,
+}
+
+const KEYWORDS: &[&str] = &[
+    "MODULE", "EXTENDS", "CONSTANT", "CONSTANTS", "VARIABLE", "VARIABLES", "ASSUME",
+    "ASSUMPTION", "AXIOM", "THEOREM", "LEMMA", "PROPOSITION", "COROLLARY", "LOCAL", "INSTANCE",
+    "WITH", "LET", "IN", "IF", "THEN", "ELSE", "CASE", "OTHER", "CHOOSE", "SUBSET", "UNION",
+    "DOMAIN", "ENABLED", "UNCHANGED", "EXCEPT", "RECURSIVE", "PROOF", "BY", "OBVIOUS", "OMITTED",
+    "QED", "DEF", "DEFS", "ONLY", "PROVE", "NEW", "STATE", "ACTION", "TEMPORAL", "LAMBDA",
+    "SUFFICES", "HAVE", "TAKE", "WITNESS", "PICK", "USE", "HIDE", "DEFINE",
+];
+
+/// Longest match first.
+const SYMS: &[&str] = &[
+    "-+->", "(\\X)", "<=>", "|->", "::=", "...", ">>_", "(+)", "(-)", "(.)", "(/)", "=>", "->",
+    "<-", "<<", ">>", "<>", "[]", "==", ":=", ":>", "<:", "::", "/\\", "..", "!!", "@@", "##", "$$",
+    "%%", "&&", "||", "|-", "|=", "-|", "=|", "=<", "<=", ">=", "/=", "//", "++", "--", "-.",
+    "**", "^^", "^+", "^*", "^#", "~>", "??", "]_", "(", ")", "{", "}", "[", "]", ",", ";", ":",
+    ".", "!", "@", "#", "$", "%", "&", "|", "-", "+", "*", "/", "^", "~", "'", "<", ">", "=",
+    "?",
+];
+
+/// Everything before the first `---- MODULE` line is ignored (Lamport: text outside
+/// the module is a comment). Returns (char index of that line, 1-based line number).
+fn find_module_start(src: &str) -> (usize, usize) {
+    let mut idx = 0;
+    for (n, line) in src.split('\n').enumerate() {
+        let t = line.trim_start();
+        if t.starts_with("----") && t.trim_start_matches('-').trim_start().starts_with("MODULE") {
+            return (idx, n + 1);
+        }
+        idx += line.chars().count() + 1;
+    }
+    (0, 1)
+}
+
+pub fn tokenize(src: &str, module_mode: bool) -> Vec<Token> {
+    let (i, line) = if module_mode { find_module_start(src) } else { (0, 1) };
+    Lexer { chars: src.chars().collect(), i, line, col: 0 }.run()
+}
+
+struct Lexer {
+    chars: Vec<char>,
+    i: usize,
+    line: usize,
+    col: usize,
+}
+
+impl Lexer {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.i).copied()
+    }
+    fn peek_at(&self, n: usize) -> Option<char> {
+        self.chars.get(self.i + n).copied()
+    }
+    fn bump(&mut self) {
+        if let Some(&c) = self.chars.get(self.i) {
+            if c == '\n' {
+                self.line += 1;
+                self.col = 0;
+            } else {
+                self.col += 1;
+            }
+            self.i += 1;
+        }
+    }
+    fn bump_n(&mut self, n: usize) {
+        for _ in 0..n {
+            self.bump();
+        }
+    }
+    fn starts_with(&self, s: &str) -> bool {
+        s.chars().enumerate().all(|(k, c)| self.peek_at(k) == Some(c))
+    }
+
+    fn skip_trivia(&mut self) -> Result<(), (String, usize, usize)> {
+        loop {
+            match self.peek() {
+                Some(c) if c.is_whitespace() => self.bump(),
+                Some('\\') if self.peek_at(1) == Some('*') => {
+                    while let Some(c) = self.peek() {
+                        if c == '\n' {
+                            break;
+                        }
+                        self.bump();
+                    }
+                }
+                Some('(') if self.peek_at(1) == Some('*') => {
+                    let (sl, sc) = (self.line, self.col);
+                    self.bump_n(2);
+                    let mut depth = 1;
+                    while depth > 0 {
+                        match (self.peek(), self.peek_at(1)) {
+                            (None, _) => return Err(("unterminated comment".into(), sl, sc)),
+                            (Some('('), Some('*')) => {
+                                self.bump_n(2);
+                                depth += 1;
+                            }
+                            (Some('*'), Some(')')) => {
+                                self.bump_n(2);
+                                depth -= 1;
+                            }
+                            _ => self.bump(),
+                        }
+                    }
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn run(mut self) -> Vec<Token> {
+        let mut out = Vec::new();
+        loop {
+            if let Err((msg, line, col)) = self.skip_trivia() {
+                out.push(Token { tok: Tok::Error(msg), line, col });
+                break;
+            }
+            if self.peek().is_none() {
+                break;
+            }
+            self.next_token(&mut out);
+        }
+        out.push(Token { tok: Tok::Eof, line: self.line, col: self.col });
+        out
+    }
+
+    fn next_token(&mut self, out: &mut Vec<Token>) {
+        let (line, col) = (self.line, self.col);
+        let mut push = |tok: Tok| out.push(Token { tok, line, col });
+        let c = self.peek().unwrap();
+
+        if c.is_ascii_alphanumeric() || c == '_' {
+            let start = self.i;
+            while matches!(self.peek(), Some(ch) if ch.is_ascii_alphanumeric() || ch == '_') {
+                self.bump();
+            }
+            let word: String = self.chars[start..self.i].iter().collect();
+            if word.chars().all(|ch| ch.is_ascii_digit()) {
+                let mut text = word;
+                if self.peek() == Some('.') && matches!(self.peek_at(1), Some(d) if d.is_ascii_digit()) {
+                    text.push('.');
+                    self.bump();
+                    while let Some(d) = self.peek().filter(|d| d.is_ascii_digit()) {
+                        text.push(d);
+                        self.bump();
+                    }
+                }
+                push(Tok::Number(text));
+            } else if !word.chars().any(|ch| ch.is_ascii_alphabetic()) {
+                if word == "_" {
+                    push(Tok::Sym("_".into()));
+                } else {
+                    push(Tok::Error(format!("invalid identifier `{word}`")));
+                }
+            } else if word.starts_with("WF_") || word.starts_with("SF_") {
+                let kw = if word.starts_with("WF_") { "WF_" } else { "SF_" };
+                push(Tok::Kw(kw));
+                let rest = &word[3..];
+                if !rest.is_empty() {
+                    out.push(Token { tok: Tok::Ident(rest.to_string()), line, col: col + 3 });
+                }
+            } else if let Some(k) = KEYWORDS.iter().find(|k| **k == word) {
+                push(Tok::Kw(k));
+            } else {
+                push(Tok::Ident(word));
+            }
+            return;
+        }
+
+        if c == '"' {
+            self.bump();
+            let mut s = String::new();
+            loop {
+                match self.peek() {
+                    None | Some('\n') => {
+                        push(Tok::Error("unterminated string".into()));
+                        return;
+                    }
+                    Some('"') => {
+                        self.bump();
+                        break;
+                    }
+                    Some('\\') => {
+                        self.bump();
+                        let esc = match self.peek() {
+                            Some('"') => '"',
+                            Some('\\') => '\\',
+                            Some('t') => '\t',
+                            Some('n') => '\n',
+                            Some('f') => '\x0c',
+                            Some('r') => '\r',
+                            _ => {
+                                push(Tok::Error("invalid escape in string".into()));
+                                return;
+                            }
+                        };
+                        s.push(esc);
+                        self.bump();
+                    }
+                    Some(ch) => {
+                        s.push(ch);
+                        self.bump();
+                    }
+                }
+            }
+            push(Tok::Str(s));
+            return;
+        }
+
+        if c == '-' && self.starts_with("----") {
+            while self.peek() == Some('-') {
+                self.bump();
+            }
+            push(Tok::Sep);
+            return;
+        }
+        if c == '=' && self.starts_with("====") {
+            while self.peek() == Some('=') {
+                self.bump();
+            }
+            push(Tok::End);
+            return;
+        }
+
+        if c == '\\' {
+            if let (Some(c1), Some(c2)) = (self.peek_at(1), self.peek_at(2)) {
+                let ok = match c1 {
+                    'b' | 'B' => matches!(c2, '0' | '1'),
+                    'o' | 'O' => ('0'..='7').contains(&c2),
+                    'h' | 'H' => c2.is_ascii_hexdigit(),
+                    _ => false,
+                };
+                if ok {
+                    let mut text = String::from("\\");
+                    text.push(c1);
+                    self.bump_n(2);
+                    while let Some(d) = self.peek() {
+                        let good = match c1 {
+                            'b' | 'B' => matches!(d, '0' | '1'),
+                            'o' | 'O' => ('0'..='7').contains(&d),
+                            _ => d.is_ascii_hexdigit(),
+                        };
+                        if !good {
+                            break;
+                        }
+                        text.push(d);
+                        self.bump();
+                    }
+                    push(Tok::Number(text));
+                    return;
+                }
+            }
+            match self.peek_at(1) {
+                Some(l) if l.is_ascii_alphabetic() => {
+                    let mut text = String::from("\\");
+                    self.bump();
+                    while let Some(ch) = self.peek().filter(|ch| ch.is_ascii_alphabetic()) {
+                        text.push(ch);
+                        self.bump();
+                    }
+                    push(Tok::Sym(text));
+                }
+                Some('/') => {
+                    self.bump_n(2);
+                    push(Tok::Sym("\\/".into()));
+                }
+                _ => {
+                    self.bump();
+                    push(Tok::Sym("\\".into()));
+                }
+            }
+            return;
+        }
+
+        for s in SYMS {
+            if self.starts_with(s) {
+                self.bump_n(s.chars().count());
+                push(Tok::Sym((*s).to_string()));
+                return;
+            }
+        }
+        self.bump();
+        push(Tok::Error(format!("unexpected character `{c}`")));
+    }
+}
