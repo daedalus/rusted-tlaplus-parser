@@ -1,4 +1,4 @@
-use tlaplus_parser::*;
+use rusted_tlaplus_parser::*;
 
 fn e(src: &str) -> Expr {
     parse_expression(src).unwrap_or_else(|err| panic!("{src}: {err}"))
