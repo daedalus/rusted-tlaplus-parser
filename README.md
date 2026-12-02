@@ -8,6 +8,8 @@ The crate exposes two entry points:
 - `parse_module(src)` — parse a complete `.tla` source file, ignoring any text
   outside the `---- MODULE … ====` delimiters.
 - `parse_expression(src)` — parse a single expression with no module wrapper.
+- `parse_module_with(src, Dialect)` / `parse_expression_with(src, Dialect)` — choose which
+  SANY behaviour to mirror (see [SANY compatibility](#sany-compatibility)).
 
 The AST is defined in `src/ast.rs` and implements `Display`, so any parsed module
 pretty-prints back to the same TLA+ text.
@@ -25,18 +27,42 @@ pretty-prints back to the same TLA+ text.
 - Module-level units: `CONSTANT`/`VARIABLE`, `ASSUME`, `THEOREM`, `INSTANCE`,
   `RECURSIVE`, `USE`/`HIDE`, `LOCAL`, nested modules, and structured TLAPS
   proofs (steps, `QED`, `SUFFICES`, `PICK`, `TAKE`, `WITNESS`, …).
+- Labels (`Name :: expr`), `Op!2!3!(q)` sub-expression selectors, operator symbols as
+  values/arguments (`F(R, +)`), `LAMBDA`, and Unicode operator synonyms (`∧`, `≤`, `⊕`, …).
 - Zero runtime dependencies.
+
+## SANY compatibility
+
+The parser is checked against the reference parser (SANY) by *differential testing*,
+and its rules are taken from the SANY sources (`tla2sany/parser/*` in
+[tlaplus/tlaplus](https://github.com/tlaplus/tlaplus)), not only from the printed grammar:
+
+- the operator table (116 symbols) is diffed mechanically against `Operators.java`;
+- precedence conflicts, the unary-minus rule (`x * -y`) and labels follow `OperatorStack`
+  / `labelDoesNotChangeParse`;
+- TLAPS proof levels (`<*>`, `<+>`, numbered steps, QED, which steps may carry proofs, where
+  step numbers may be used) are a port of `beginsProof` / `correctLevel` / `Proof()`.
+
+`Dialect` selects the SANY behaviour:
+
+| Dialect | Mirrors | Differences |
+|---------|---------|-------------|
+| `Dialect::Current` (default) | SANY built from current `tlaplus/tlaplus` sources | `SUBSET`/`UNION` 8–8, `DOMAIN` 9–9 (documented precedence), Unicode operators accepted |
+| `Dialect::Sany2024` (`--sany-2024`) | releases up to 2.19 (Aug 2024) | `SUBSET`/`UNION`/`DOMAIN` behave as 10–13 (fixed upstream in commit `417491e`), no Unicode |
+
+See [`docs/SANY_NOTES.md`](docs/SANY_NOTES.md) and [`difftest/`](difftest/README.md).
 
 ## Command-line tool
 
 The crate ships a small CLI (the default binary):
 
 ```
-rusted-tlaplus-parser [--ast|--fmt] <file.tla | ->
+rusted-tlaplus-parser [--ast|--fmt] [--sany-2024] <file.tla | ->
 ```
 
 - `--ast` prints the parsed AST (Debug format).
 - `--fmt` pretty-prints the parsed module.
+- `--sany-2024` mirrors SANY ≤ 2.19 instead of the current SANY (see below).
 - no flag prints a one-line summary.
 
 ## Benchmark vs Java SANY
@@ -66,6 +92,20 @@ All TLA+ model files are verified to parse correctly via:
   successfully parses every model's generated `.tla` output.
 - **pytest** test suites: `test_coredump_module.py` + `test_tla_extract.py` pass
   (74/74 tests).
+
+### Differential-test results
+
+Parse-level accept/reject verdicts (and expression tree shapes, for 400+ cases) against SANY:
+
+| Set | Cases | Mismatches |
+|-----|------:|-----------:|
+| curated syntax probes (expressions, units, modules, proofs, Unicode) | 3,810 | 0 |
+| random expressions, junction layouts, TLAPS proof trees, standard-operator chains — vs current SANY | 32,000 (two fresh seeds) | 0 |
+| same probes — vs SANY 2.19 with `--sany-2024` | 3,810 | 0 |
+| real specs: [`tlaplus/Examples`](https://github.com/tlaplus/Examples) + this project's models | 436 | 0 |
+
+(For real specs, modules that are not on SANY's path were replaced by empty stub modules, which
+cannot change syntax.)
 
 ## Example
 
