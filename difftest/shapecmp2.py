@@ -1,6 +1,6 @@
 import subprocess,sys,json,os
 import xml.etree.ElementTree as ET
-OURS='/home/claude/tlaplus-parser/target/debug/shape'
+OURS=os.environ.get('TLA_SHAPE','target/debug/shape')
 def run(path,lo,hi):
     res=[]
     for i in range(lo,hi):

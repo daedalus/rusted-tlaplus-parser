@@ -1,6 +1,6 @@
 import subprocess,sys,re,os,json
 import xml.etree.ElementTree as ET
-SHAPE='/home/claude/tlaplus-parser/target/debug/shape'
+SHAPE=os.environ.get('TLA_SHAPE','target/debug/shape')
 def sany_shape(path):
     name=os.path.basename(path)[:-4]
     src=open(path).read()

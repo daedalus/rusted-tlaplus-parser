@@ -23,3 +23,17 @@ Results: 1101 probe cases + 800 random cases (2 seeds), 0 disagreements after th
 - `proofs.py`  ~150 hand-written proof cases (`pf/`, `pcases.json`)
 - `genp.py SEED N DIR`  random step trees: levels, label styles, step kinds, missing/extra QED, nested proofs, LAMBDA
 Status: every saved SANY verdict (3,523 cases across all rounds) agrees with `tlaplus-parser`.
+
+
+## Round 4 (SANY built from source, real specs)
+Reading the SANY sources (see `../docs/SANY_NOTES.md`) showed that the release jar used in rounds 1-3
+(TLC 2.19, Aug 2024) differs from the current sources (`SUBSET`/`UNION`/`DOMAIN` precedence, Unicode).
+Both can be tested: the parser has `--sany-2024` for the old behaviour.
+
+- `PV.java` reads file paths on stdin and prints `<path> accept|reject` (parse-level success) for many files in
+  one JVM (~4,000 files in 9 s instead of ~0.5 s per file). `PVold.java` is the same for the 2.19 API.
+- To get a current SANY, build `tla2tools.jar` from `tlaplus/tlaplus` (`ant -f tlatools/org.lamport.tlatools/customBuild.xml compile dist`)
+  or compile `tla2sany` + `util` from source on top of a release jar, then:
+  `javac -cp tla2tools.jar -d pv PV.java && java -cp pv:tla2tools.jar PV < files.txt`
+- Parser binary and flags: `TLA_BIN=target/debug/rusted-tlaplus-parser TLA_FLAGS=--sany-2024`.
+- `corpus_cmp.py ROOT...` compares both on a directory tree of real specs (e.g. `tlaplus/Examples`), stubbing unresolved modules.
