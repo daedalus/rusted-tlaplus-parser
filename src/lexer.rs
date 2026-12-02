@@ -56,8 +56,13 @@ fn find_module_start(src: &str) -> (usize, usize) {
 }
 
 pub fn tokenize(src: &str, module_mode: bool) -> Vec<Token> {
+    tokenize_with(src, module_mode, true)
+}
+
+/// `unicode`: accept the Unicode operator synonyms (SANY after 2.19).
+pub fn tokenize_with(src: &str, module_mode: bool, unicode: bool) -> Vec<Token> {
     let (i, line) = if module_mode { find_module_start(src) } else { (0, 1) };
-    Lexer { chars: src.chars().collect(), i, line, col: 0 }.run()
+    Lexer { chars: src.chars().collect(), i, line, col: 0, unicode }.run()
 }
 
 struct Lexer {
@@ -65,6 +70,7 @@ struct Lexer {
     i: usize,
     line: usize,
     col: usize,
+    unicode: bool,
 }
 
 impl Lexer {
@@ -302,6 +308,10 @@ impl Lexer {
             }
         }
         self.bump();
+        if let Some(ascii) = self.unicode.then(|| crate::unicode::lookup(c)).flatten() {
+            push(Tok::Sym(ascii.to_string()));
+            return;
+        }
         push(Tok::Error(format!("unexpected character `{c}`")));
     }
 }

@@ -6,7 +6,7 @@
 //!   `\/` in operand position opens a list at its column, and any token at or
 //!   left of that column ends the current item.
 use crate::ast::*;
-use crate::lexer::{tokenize, Tok, Token};
+use crate::lexer::{tokenize_with, Tok, Token};
 use crate::ops;
 use std::fmt;
 
@@ -43,6 +43,11 @@ pub struct Parser {
     toks: Vec<Token>,
     pos: usize,
     jstack: Vec<usize>,
+    dialect: ops::Dialect,
+    /// Level of each enclosing proof (-1 until its first step fixes it), like SANY's proofLevelStack.
+    proof_stack: Vec<i64>,
+    /// Last operator token consumed (SANY's `lastOp`), used by the label rule.
+    last_op: Option<ops::OpInfo>,
 }
 
 fn describe(t: &Tok) -> String {
@@ -61,7 +66,12 @@ fn describe(t: &Tok) -> String {
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Self {
-        Parser { toks, pos: 0, jstack: Vec::new() }
+        Parser { toks, pos: 0, jstack: Vec::new(), dialect: ops::Dialect::default(), proof_stack: Vec::new(), last_op: None }
+    }
+
+    pub fn with_dialect(mut self, dialect: ops::Dialect) -> Self {
+        self.dialect = dialect;
+        self
     }
 
     // ---------- token helpers ----------
@@ -106,7 +116,10 @@ impl Parser {
         match self.tok_at(n) {
             Tok::Ident(_) | Tok::Number(_) => true,
             Tok::Sym(s) => {
-                s == ":" || ops::infix(s).is_some() || ops::prefix(s).is_some() || ops::postfix(s).is_some()
+                matches!(s.as_str(), ":" | "<<" | ">>" | "@" | "(")
+                    || ops::infix(s).is_some()
+                    || ops::prefix(s).is_some()
+                    || ops::postfix(s).is_some()
             }
             _ => false,
         }
@@ -198,11 +211,34 @@ impl Parser {
                 Tok::Sym(s) => s.clone(),
                 _ => break,
             };
+            if lex == "::" {
+                // Label: `Name :: expr` (SANY ExtendableExpr, COLONCOLON case).
+                if !Self::is_label(&left) {
+                    return Err(self.error_here("`::` does not follow a label".into()));
+                }
+                self.advance();
+                let body = self.parse_bp(None)?;
+                let changes = match (&body, ctx, self.last_op) {
+                    (Expr::Infix { op, .. }, Some(c), Some(l)) if ops::infix(op).map_or(true, |i| i.canon != "\\X") => {
+                        !(c.hi < l.lo)
+                    }
+                    (Expr::Postfix { .. }, Some(c), Some(l)) => !(c.hi < l.lo),
+                    _ => false,
+                };
+                if changes {
+                    return Err(self.error_here("removing the label would change how the expression parses".into()));
+                }
+                left = Expr::Label { label: Box::new(left), body: Box::new(body) };
+                continue;
+            }
             if let Some(info) = ops::postfix(&lex) {
                 match self.compare(ctx, &lex, &info)? {
                     Cmp::Consume => {
+                        self.last_op = Some(info);
                         self.advance();
                         left = Expr::Postfix { op: lex, arg: Box::new(left) };
+                        // `x'[i]` and `x'.f`: application / selection bind tighter than `'`
+                        left = self.parse_postfix_tail(left)?;
                         continue;
                     }
                     Cmp::Stop => break,
@@ -211,6 +247,7 @@ impl Parser {
             if let Some(info) = ops::infix(&lex) {
                 match self.compare(ctx, &lex, &info)? {
                     Cmp::Consume => {
+                        self.last_op = Some(info);
                         self.advance();
                         let c = Ctx {
                             name: lex.clone(),
@@ -241,17 +278,18 @@ impl Parser {
             _ => None,
         };
         if let Some(lex) = lex {
-            if let Some(info) = ops::prefix(&lex) {
-                // SANY: a high-precedence prefix operator (unary minus) cannot be the right
-                // operand of a tighter infix operator, e.g. `x * -y`.
+            if let Some(info) = ops::prefix_for(self.dialect, &lex) {
+                // SANY (OperatorStack.reduceStack, mixfix case): unary minus is looked up as `-.`
+                // (12-12) and conflicts with a preceding operator that binds tighter, e.g. `x * -y`.
                 if let Some(c) = ctx {
-                    if info.lo >= 12 && c.lo > info.hi {
+                    if lex == "-" && c.lo > info.hi {
                         return Err(self.error_here(format!(
                             "precedence conflict between `{}` and `{lex}`; add parentheses",
                             c.name
                         )));
                     }
                 }
+                self.last_op = Some(info);
                 self.advance();
                 let c = Ctx { name: lex.clone(), lo: info.lo, hi: info.hi, left_assoc: None };
                 let arg = self.parse_bp(Some(&c))?;
@@ -262,7 +300,12 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> PResult<Expr> {
-        let mut e = self.parse_atom()?;
+        let e = self.parse_atom()?;
+        self.parse_postfix_tail(e)
+    }
+
+    /// `e[args]` (function application) and `e.field`, repeatedly.
+    fn parse_postfix_tail(&mut self, mut e: Expr) -> PResult<Expr> {
         loop {
             if self.at_boundary() {
                 break;
@@ -275,6 +318,7 @@ impl Parser {
                     args.push(self.parse_expr()?);
                 }
                 self.expect_sym("]")?;
+                self.last_op = Some(ops::OpInfo { canon: "[", lo: 16, hi: 16, assoc: true });
                 e = Expr::FnApply { f: Box::new(e), args };
             } else if self.is_sym(".") && self.is_field_at(1) {
                 self.advance();
@@ -332,9 +376,18 @@ impl Parser {
                     self.advance();
                     Ok(Expr::At)
                 }
+                "<" if self.at_step_header() => self.parse_step_ref(),
                 "\\A" | "\\E" | "\\AA" | "\\EE" => self.parse_quant(&s),
                 _ if ops::infix(&s).map_or(false, |i| i.canon == "/\\" || i.canon == "\\/") => {
                     self.parse_junction()
+                }
+                // SANY accepts an infix/postfix operator symbol (or `-.`) as an operand
+                // (an operator used as a value, e.g. `Op == +`); prefix operators need an argument.
+                _ if (ops::infix(&s).is_some() || ops::postfix(&s).is_some()) && ops::prefix(&s).is_none()
+                    || s == "-." =>
+                {
+                    self.advance();
+                    Ok(Expr::Ident(s))
                 }
                 _ => self.expected("an expression"),
             },
@@ -343,11 +396,8 @@ impl Parser {
     }
 
     /// Operator argument: an expression or `LAMBDA a, b : body` (only allowed here).
-    fn parse_arg(&mut self) -> PResult<Expr> {
-        if !self.is_kw("LAMBDA") {
-            return self.parse_expr();
-        }
-        self.advance();
+    fn parse_lambda(&mut self) -> PResult<Expr> {
+        self.expect_kw("LAMBDA")?;
         let mut params = vec![self.expect_ident()?];
         while self.is_sym(",") {
             self.advance();
@@ -356,6 +406,26 @@ impl Parser {
         self.expect_sym(":")?;
         let body = self.parse_expr()?;
         Ok(Expr::Lambda { params, body: Box::new(body) })
+    }
+
+    fn parse_arg(&mut self) -> PResult<Expr> {
+        // a bare operator symbol passed as an argument: `IsGroup(R, Zero, +)`
+        let sym = match self.tok() {
+            Tok::Sym(s) => Some(s.clone()),
+            Tok::Kw(k) if ops::prefix(k).is_some() => Some((*k).to_string()),
+            _ => None,
+        };
+        if let Some(s) = sym {
+            let is_op = ops::infix(&s).is_some() || ops::prefix(&s).is_some() || ops::postfix(&s).is_some();
+            if is_op && (self.is_sym_at(1, ",") || self.is_sym_at(1, ")")) {
+                self.advance();
+                return Ok(Expr::Ident(s));
+            }
+        }
+        if !self.is_kw("LAMBDA") {
+            return self.parse_expr();
+        }
+        self.parse_lambda()
     }
 
     fn parse_args(&mut self) -> PResult<Vec<Expr>> {
@@ -372,8 +442,16 @@ impl Parser {
     fn parse_name_ref(&mut self, allow_args: bool) -> PResult<Expr> {
         let mut segs: Vec<Segment> = Vec::new();
         loop {
-            let name = if segs.is_empty() { self.expect_ident()? } else { self.take_name()? };
-            let args = if allow_args && self.is_sym("(") && !self.at_boundary() {
+            // `A!(x, y)`: an argument list on its own is a segment with an empty name
+            let args_only = !segs.is_empty() && self.is_sym("(");
+            let name = if args_only {
+                String::new()
+            } else if segs.is_empty() {
+                self.expect_ident()?
+            } else {
+                self.take_name()?
+            };
+            let args = if (args_only || allow_args) && self.is_sym("(") && !self.at_boundary() {
                 Some(self.parse_args()?)
             } else {
                 None
@@ -393,6 +471,14 @@ impl Parser {
             })
         } else {
             Ok(Expr::Qualified(segs))
+        }
+    }
+
+    fn is_label(e: &Expr) -> bool {
+        match e {
+            Expr::Ident(_) => true,
+            Expr::Apply { args, .. } => args.iter().all(|a| matches!(a, Expr::Ident(_))),
+            _ => false,
         }
     }
 
@@ -838,6 +924,9 @@ impl Parser {
     }
 
     fn parse_subst_rhs(&mut self) -> PResult<Expr> {
+        if self.is_kw("LAMBDA") {
+            return self.parse_lambda();
+        }
         if let Tok::Sym(s) = self.tok().clone() {
             let infix_only = ops::infix(&s).is_some() && ops::prefix(&s).is_none();
             let ambiguous = ops::prefix(&s).is_some() && ops::infix(&s).is_some();
@@ -915,11 +1004,69 @@ impl Parser {
         Ok((level, label))
     }
 
-    fn level_cmp_deeper(parent: &str, child: &str) -> bool {
-        match (parent.parse::<u64>(), child.parse::<u64>()) {
-            (Ok(p), Ok(c)) => c > p,
-            _ => child == "+",
+    // Port of SANY's proof-level machinery (TLAplusParser.java: beginsProof, correctLevel).
+    fn proof_depth(&self) -> i64 {
+        self.proof_stack.len() as i64 - 1
+    }
+
+    /// -1 for `<*>`, -2 for `<+>`, otherwise the number of the step header at the cursor.
+    fn header_code(&self) -> i64 {
+        match self.tok_at(1) {
+            Tok::Number(n) => n.parse().unwrap_or(i64::MAX / 2),
+            Tok::Sym(s) if s == "*" => -1,
+            Tok::Sym(s) if s == "+" => -2,
+            _ => -3,
         }
+    }
+
+    fn begins_proof(&self) -> bool {
+        if matches!(self.tok(), Tok::Kw(k) if matches!(*k, "BY" | "PROOF" | "OBVIOUS" | "OMITTED")) {
+            return true;
+        }
+        if !self.at_step_header() {
+            return false;
+        }
+        let d = self.proof_depth();
+        match self.header_code() {
+            -1 => d < 0,
+            -2 => true,
+            n => d < 0 || (self.proof_stack[d as usize] >= 0 && n > self.proof_stack[d as usize]),
+        }
+    }
+
+    fn correct_level(&mut self, code: i64) -> bool {
+        let d = self.proof_depth() as usize;
+        let last = if d > 0 { self.proof_stack[d - 1] } else { -1 };
+        match code {
+            -1 => {
+                if self.proof_stack[d] < 0 {
+                    self.proof_stack[d] = last + 1;
+                }
+                true
+            }
+            -2 => {
+                if self.proof_stack[d] < 0 {
+                    self.proof_stack[d] = last + 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            n => {
+                if self.proof_stack[d] < 0 {
+                    self.proof_stack[d] = n;
+                    n > last
+                } else {
+                    self.proof_stack[d] == n
+                }
+            }
+        }
+    }
+
+    /// Number of tokens in the step header at the cursor (`<`, level, `>`, label?, dot?).
+    fn header_len(&self) -> usize {
+        let (_, has_label, has_dot) = self.header_shape();
+        3 + has_label as usize + has_dot as usize
     }
 
     fn parse_assertion(&mut self) -> PResult<Expr> {
@@ -981,11 +1128,27 @@ impl Parser {
         Ok(name)
     }
 
-    fn parse_fact(&mut self, depth: usize) -> PResult<Expr> {
+    fn parse_fact(&mut self) -> PResult<Expr> {
         if self.at_step_header() {
+            return self.parse_step_ref();
+        }
+        self.parse_expr()
+    }
+
+    /// A step number used as an expression (`BY <1>2`, `x <=> <4>4`); only legal inside a proof.
+    fn parse_step_ref(&mut self) -> PResult<Expr> {
+        {
             let (level, has_label, has_dot) = self.header_shape();
-            if has_dot || depth == 0 {
-                return self.expected("a fact (step references are only allowed inside a proof)");
+            let d = self.proof_depth();
+            let level_known = d >= 0 && self.proof_stack[d as usize] >= 0;
+            if has_dot || !has_label && level != "*" {
+                return self.expected("a fact");
+            }
+            if !level_known && d <= 0 {
+                return Err(self.error_here("step number used outside a proof".into()));
+            }
+            if level == "+" {
+                return Err(self.error_here("`<+>` step number used in an expression".into()));
             }
             self.advance();
             self.advance();
@@ -994,9 +1157,8 @@ impl Parser {
             if has_label {
                 text.push_str(&self.take_name()?);
             }
-            return Ok(Expr::Ident(text));
+            Ok(Expr::Ident(text))
         }
-        self.parse_expr()
     }
 
     fn fact_starts(&self) -> bool {
@@ -1007,13 +1169,14 @@ impl Parser {
             return false;
         }
         if self.at_step_header() {
-            let (_, _, has_dot) = self.header_shape();
-            return !has_dot;
+            // only a labelled, dot-less step number (`<1>2`, `<*>2`) is a fact; `<1>` or `<1>2.` starts a step
+            let (_, has_label, has_dot) = self.header_shape();
+            return has_label && !has_dot;
         }
         true
     }
 
-    fn parse_by_clause(&mut self, depth: usize, allow_only: bool) -> PResult<ByClause> {
+    fn parse_by_clause(&mut self, allow_only: bool) -> PResult<ByClause> {
         let mut only = false;
         if self.is_kw("ONLY") {
             if !allow_only {
@@ -1024,10 +1187,10 @@ impl Parser {
         }
         let mut facts = Vec::new();
         if self.fact_starts() {
-            facts.push(self.parse_fact(depth)?);
+            facts.push(self.parse_fact()?);
             while self.is_sym(",") {
                 self.advance();
-                facts.push(self.parse_fact(depth)?);
+                facts.push(self.parse_fact()?);
             }
         }
         let mut defs = Vec::new();
@@ -1042,75 +1205,67 @@ impl Parser {
         Ok(ByClause { only, facts, defs })
     }
 
-    /// Optional proof after a theorem (`parent == None`) or a step (`parent == Some(level)`).
-    fn parse_proof_opt(&mut self, depth: usize, parent: Option<&str>) -> PResult<Option<Proof>> {
-        let had = if self.is_kw("PROOF") {
-            self.advance();
-            true
-        } else {
-            false
-        };
-        if self.is_kw("OBVIOUS") {
-            self.advance();
-            return Ok(Some(Proof::Obvious));
+    /// SANY `Proof()`: pushes a proof level, parses a terminal proof or a step list ending in QED.
+    fn parse_proof(&mut self) -> PResult<Proof> {
+        if self.proof_depth() >= 99 {
+            return Err(self.error_here("proofs nested too deeply".into()));
         }
-        if self.is_kw("OMITTED") {
+        self.proof_stack.push(-1);
+        let r = self.parse_proof_body();
+        self.proof_stack.pop();
+        r
+    }
+
+    fn parse_proof_body(&mut self) -> PResult<Proof> {
+        if self.is_kw("PROOF") {
             self.advance();
-            return Ok(Some(Proof::Omitted));
         }
         if self.is_kw("BY") {
             self.advance();
-            return Ok(Some(Proof::By(self.parse_by_clause(depth, true)?)));
+            return Ok(Proof::By(self.parse_by_clause(true)?));
         }
-        if self.at_step_header() {
-            let (lvl, _, _) = self.header_shape();
-            let nested = match parent {
-                None => true,
-                Some(p) => Self::level_cmp_deeper(p, &lvl),
-            };
-            if nested || had {
-                return Ok(Some(Proof::Steps(self.parse_steps(depth + 1)?)));
-            }
+        if self.is_kw("OBVIOUS") {
+            self.advance();
+            return Ok(Proof::Obvious);
         }
-        if had {
-            return self.expected("a proof (OBVIOUS, OMITTED, BY or steps)");
+        if self.is_kw("OMITTED") {
+            self.advance();
+            return Ok(Proof::Omitted);
         }
-        Ok(None)
-    }
-
-    fn parse_steps(&mut self, depth: usize) -> PResult<Vec<Step>> {
-        let proof_level = self.header_shape().0;
         let mut steps = Vec::new();
         loop {
             if !self.at_step_header() {
-                return self.expected("a proof step `<n>...`");
+                return self.expected("a proof step `<n>...` (a proof must end with a QED step)");
             }
-            let (level, label) = self.parse_header()?;
-            let kind = self.parse_step_kind(depth)?;
-            let is_qed = matches!(kind, StepKind::Qed);
-            let may_have_proof = matches!(
-                kind,
-                StepKind::Qed | StepKind::Assert(_) | StepKind::Suffices(_) | StepKind::Case(_) | StepKind::Pick { .. }
-            );
-            let proof = if may_have_proof { self.parse_proof_opt(depth, Some(&level))? } else { None };
-            steps.push(Step { level, label, kind, proof });
-            let sibling = self.at_step_header() && {
-                let l = self.header_shape().0;
-                l == proof_level || l == "*" || proof_level == "*"
-            };
-            if is_qed {
-                // after QED a `<*>` header belongs to the enclosing proof; only an equal number is an error
-                let same_number = self.at_step_header() && self.header_shape().0 == proof_level && proof_level != "*";
-                if same_number {
-                    return Err(self.error_here("no step may follow QED at the same level".into()));
-                }
+            let n = self.header_len();
+            if matches!(self.tok_at(n), Tok::Kw("QED")) {
                 break;
             }
-            if !sibling {
-                return self.expected("a step at this level (a proof must end with a QED step)");
-            }
+            steps.push(self.parse_step()?);
         }
-        Ok(steps)
+        steps.push(self.parse_step()?);
+        Ok(Proof::Steps(steps))
+    }
+
+    fn parse_step(&mut self) -> PResult<Step> {
+        let code = self.header_code();
+        if !self.correct_level(code) {
+            return Err(self.error_here("step number has the wrong level".into()));
+        }
+        let (level, label) = self.parse_header()?;
+        let kind = self.parse_step_kind()?;
+        let may_have_proof = matches!(
+            kind,
+            StepKind::Qed | StepKind::Assert(_) | StepKind::Suffices(_) | StepKind::Case(_) | StepKind::Pick { .. }
+        );
+        let mut proof = None;
+        if self.begins_proof() {
+            if !may_have_proof {
+                return Err(self.error_here("this kind of step does not take a proof".into()));
+            }
+            proof = Some(self.parse_proof()?);
+        }
+        Ok(Step { level, label, kind, proof })
     }
 
     fn starts_definition(&self) -> bool {
@@ -1118,7 +1273,7 @@ impl Parser {
             && (self.is_ident_at(0) || self.prefix_decl_lex().is_some() || self.is_kw("RECURSIVE") || self.is_kw("LOCAL"))
     }
 
-    fn parse_step_kind(&mut self, depth: usize) -> PResult<StepKind> {
+    fn parse_step_kind(&mut self) -> PResult<StepKind> {
         let kw = match self.tok() {
             Tok::Kw(k) => Some(*k),
             _ => None,
@@ -1161,11 +1316,11 @@ impl Parser {
             }
             Some("USE") => {
                 self.advance();
-                StepKind::Use(self.parse_by_clause(depth, true)?)
+                StepKind::Use(self.parse_by_clause(true)?)
             }
             Some("HIDE") => {
                 self.advance();
-                StepKind::Hide(self.parse_by_clause(depth, true)?)
+                StepKind::Hide(self.parse_by_clause(true)?)
             }
             Some("DEFINE") => {
                 self.advance();
@@ -1186,7 +1341,19 @@ impl Parser {
                 }
                 StepKind::Define(defs)
             }
-            _ => StepKind::Assert(self.parse_assertion()?),
+            Some("INSTANCE") => {
+                let inst = self.parse_instance_body()?;
+                StepKind::Define(vec![Unit::Instance { local: false, inst }])
+            }
+            _ => {
+                // a definition written directly as a step: `<1> P(b) == ...`
+                if self.is_ident_at(0) || self.prefix_decl_lex().is_some() {
+                    if let Some(def) = self.attempt(|p| p.parse_definition(false)) {
+                        return Ok(StepKind::Define(vec![def]));
+                    }
+                }
+                StepKind::Assert(self.parse_assertion()?)
+            }
         })
     }
 
@@ -1312,12 +1479,12 @@ impl Parser {
                 self.advance();
                 let name = self.optional_name();
                 let expr = self.parse_assertion()?;
-                let proof = self.parse_proof_opt(0, None)?;
+                let proof = if self.begins_proof() { Some(self.parse_proof()?) } else { None };
                 Ok(Unit::Theorem { kind: k.to_string(), name, expr, proof })
             }
             Some(k @ ("USE" | "HIDE")) => {
                 self.advance();
-                let clause = self.parse_by_clause(0, false)?;
+                let clause = self.parse_by_clause(false)?;
                 Ok(Unit::Use { hide: k == "HIDE", clause })
             }
             Some("LOCAL") => {
@@ -1388,12 +1555,20 @@ impl Parser {
 
 /// Parse a complete TLA+ source file (text outside the module is ignored).
 pub fn parse_module(src: &str) -> PResult<Module> {
-    Parser::new(tokenize(src, true)).parse_module()
+    parse_module_with(src, ops::Dialect::default())
+}
+
+pub fn parse_module_with(src: &str, dialect: ops::Dialect) -> PResult<Module> {
+    Parser::new(tokenize_with(src, true, dialect != ops::Dialect::Sany2024)).with_dialect(dialect).parse_module()
 }
 
 /// Parse a single expression (no module wrapper).
 pub fn parse_expression(src: &str) -> PResult<Expr> {
-    let mut p = Parser::new(tokenize(src, false));
+    parse_expression_with(src, ops::Dialect::default())
+}
+
+pub fn parse_expression_with(src: &str, dialect: ops::Dialect) -> PResult<Expr> {
+    let mut p = Parser::new(tokenize_with(src, false, dialect != ops::Dialect::Sany2024)).with_dialect(dialect);
     let e = p.parse_expr()?;
     if !matches!(p.tok(), Tok::Eof) {
         return p.expected("end of expression");

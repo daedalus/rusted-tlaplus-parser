@@ -165,11 +165,19 @@ fn sany_differential_regressions() {
     assert!(parse_expression("a \\leadsto b").is_err());
     assert!(fails("a !! b !! c").contains("precedence conflict"));
     assert!(parse_expression("a $ b $ c").is_ok());
-    // SUBSET/UNION/DOMAIN behave as precedence 10-13.
-    assert!(parse_expression("SUBSET x \\cup y").is_ok());
-    assert!(parse_expression("DOMAIN x .. y").is_ok());
-    assert!(parse_expression("SUBSET x ^ y").is_ok());
+    // SUBSET/UNION/DOMAIN: SANY <= 2.19 behaves as precedence 10-13 ...
+    let old = |src: &str| parse_expression_with(src, Dialect::Sany2024);
+    assert!(old("SUBSET x \\cup y").is_ok());
+    assert!(old("DOMAIN x .. y").is_ok());
+    assert!(old("SUBSET x ^ y").is_ok());
     for src in ["SUBSET x + y", "UNION x * y", "DOMAIN x - y", "SUBSET x !! y"] {
+        assert!(old(src).is_err(), "{src}");
+    }
+    // ... current SANY uses the documented ranges (SUBSET/UNION 8-8, DOMAIN 9-9).
+    for src in ["SUBSET x + y", "UNION x * y", "DOMAIN x - y", "SUBSET x .. y", "SUBSET x = y"] {
+        assert!(parse_expression(src).is_ok(), "{src}");
+    }
+    for src in ["SUBSET x \\cup y", "UNION x \\ y", "DOMAIN x .. y", "DOMAIN x ... y"] {
         assert!(fails(src).contains("precedence conflict"), "{src}");
     }
     // unary minus cannot be the right operand of a tighter infix operator
@@ -272,4 +280,72 @@ fn structured_proofs_match_sany() {
     assert!(parse_expression("F(LAMBDA a, b : a + b, 2)").is_ok());
     assert!(parse_expression("LAMBDA a : a").is_err());
     assert!(parse_expression("(LAMBDA a : a)").is_err());
+}
+
+// ---- Behaviour verified against SANY built from the current tlaplus/tlaplus sources ----
+
+#[test]
+fn labels_follow_sany() {
+    for ok in ["x :: y", "x :: y :: z", "a + b :: c * d", "f(a, b) :: x"] {
+        assert!(parse_expression(ok).is_ok(), "{ok}");
+    }
+    // not an identifier / `Op(ids)`, or removing the label would change the parse
+    for bad in ["2 :: x", "a * b :: c + d", "f(1) :: x", "(a) :: x", "a.b :: x", "x' :: y", "a \\X b :: c + d"] {
+        assert!(parse_expression(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn postfix_tails_operator_values_and_selectors() {
+    for ok in [
+        "x'[1]", "x'.f", "x'[1].g'",                                   // application/selection after a prime
+        "F(R, Zero, +)", "F(-, *)", "F(~, 1)", "F(ENABLED, 1)", "F(DOMAIN, 1)", // operator symbols as arguments
+        "A!(x)", "Op(p)!2!3!(q)'", "A!<<", "A!@", "A!+(a, b)!Bar(x)",     // sub-expression selectors
+        "+", "x + +", "{+}", "IF + THEN 1 ELSE 2", "-.",                  // an infix/postfix operator as a value
+    ] {
+        assert!(parse_expression(ok).is_ok(), "{ok}");
+    }
+    for bad in ["-", "~", "[]", "ENABLED", "\\wr 1", "a \\wr b \\wr c", "a \\wr b ^^ c"] {
+        assert!(parse_expression(bad).is_err(), "{bad}");
+    }
+    assert!(parse_expression("a $ b ^^ c").is_ok());
+}
+
+#[test]
+fn proof_levels_follow_sany() {
+    let ok = |body: &str| parse_module(&format!("---- MODULE M ----\n{body}\n====")).is_ok();
+    for good in [
+        "THEOREM x <1>1. y <*>2. QED",
+        "THEOREM x <*>1. y <*>2. QED",
+        "THEOREM x <+>1. y <*>2. QED",
+        "THEOREM x <1>1. y <+>1. QED <1>2. QED",
+        "THEOREM x <1>1. y <1>2. QED BY <1>1",
+        "THEOREM x <1>1. y <1>2. QED BY <*>1",
+        "THEOREM x <1>1. y <1>2. z <=> <1>1 <1>3. QED", // step number as an expression
+        "THEOREM x <1>1. y <1>2. P(b) == 1 <1>3. QED",  // definition step without DEFINE
+        "THEOREM x <1>1. INSTANCE M <1>2. QED",
+        "THEOREM x <2>1. y <2>2. QED",
+        "THEOREM x <1>1. y <3>1. QED <1>2. QED",
+        "I == INSTANCE M WITH K <- LAMBDA s, l : TRUE, c <- 1",
+    ] {
+        assert!(ok(good), "{good}");
+    }
+    for bad in [
+        "THEOREM x <*>1. y <1>2. QED",
+        "THEOREM x <1>1. y <+>2. QED",
+        "THEOREM x <+>1. y <+>2. QED",
+        "THEOREM x <1>1. y <2>1. z OBVIOUS <*> QED",
+        "THEOREM x <1>1. y <1>2. QED BY <+>1",
+        "THEOREM x <1>1. y <2>2. QED",
+    ] {
+        assert!(!ok(bad), "{bad}");
+    }
+}
+
+#[test]
+fn unicode_operators_depend_on_dialect() {
+    for ok in ["x ∧ y", "¬ x", "x ≤ y", "x ⊕ y ⊕ z", "□ x"] {
+        assert!(parse_expression(ok).is_ok(), "{ok}");
+        assert!(parse_expression_with(ok, Dialect::Sany2024).is_err(), "{ok} (2.19)");
+    }
 }

@@ -188,6 +188,8 @@ pub enum Expr {
     Let { defs: Vec<Unit>, body: Box<Expr> },
     Junction { kind: Junction, items: Vec<Expr> },
     AssumeProve { assumes: Vec<Assume>, goal: Box<Expr> },
+    /// `Name :: expr` or `Op(a, b) :: expr`.
+    Label { label: Box<Expr>, body: Box<Expr> },
     Lambda { params: Vec<String>, body: Box<Expr> },
 }
 
@@ -312,6 +314,7 @@ impl Display for Expr {
                 write!(f, "CASE {}", parts.join(" [] "))
             }
             Let { defs, body } => write!(f, "LET {} IN {body}", join(defs, " ")),
+            Label { label, body } => write!(f, "{label} :: {body}"),
             AssumeProve { assumes, goal } => write!(f, "ASSUME {} PROVE {goal}", join(assumes, ", ")),
             Lambda { params, body } => write!(f, "LAMBDA {} : {body}", params.join(", ")),
             Junction { kind, items } => {

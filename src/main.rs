@@ -1,11 +1,11 @@
 use std::io::Read;
-use rusted_tlaplus_parser::{parse_module, Unit};
+use rusted_tlaplus_parser::{parse_module_with, Dialect, Unit};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |f: &str| args.iter().any(|a| a == f);
     let Some(path) = args.iter().find(|a| !a.starts_with("--") || *a == "-") else {
-        eprintln!("usage: tlaplus-parser [--ast|--fmt] <file.tla | ->");
+        eprintln!("usage: rusted-tlaplus-parser [--ast|--fmt] [--sany-2024] <file.tla | ->");
         std::process::exit(2);
     };
     let mut src = String::new();
@@ -18,7 +18,8 @@ fn main() {
         eprintln!("{path}: {e}");
         std::process::exit(2);
     }
-    match parse_module(&src) {
+    let dialect = if flag("--sany-2024") { Dialect::Sany2024 } else { Dialect::Current };
+    match parse_module_with(&src, dialect) {
         Ok(m) => {
             if flag("--ast") {
                 println!("{m:#?}");

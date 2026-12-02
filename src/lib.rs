@@ -2,7 +2,9 @@
 pub mod ast;
 pub mod lexer;
 pub mod ops;
+pub mod unicode;
 pub mod parser;
 
 pub use ast::*;
-pub use parser::{parse_expression, parse_module, ParseError};
+pub use ops::Dialect;
+pub use parser::{parse_expression, parse_expression_with, parse_module, parse_module_with, ParseError};

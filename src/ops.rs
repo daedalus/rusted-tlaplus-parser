@@ -26,7 +26,7 @@ pub static INFIX: &[Row] = &[
             "\\subset", "\\subseteq", "\\supset", "\\supseteq", "\\prec", "\\preceq", "\\succ",
             "\\succeq", "\\ll", "\\gg", "\\sqsubset", "\\sqsubseteq", "\\sqsupset",
             "\\sqsupseteq", "|-", "|=", "-|", "=|", "\\sim", "\\simeq", "\\approx", "\\cong",
-            "\\asymp", "\\doteq", "\\propto", ":=", "::=", "::",
+            "\\asymp", "\\doteq", "\\propto", ":=", "::=",
         ],
         5,
         5,
@@ -47,7 +47,7 @@ pub static INFIX: &[Row] = &[
     (&["\\sqcap"], 9, 13, true),
     (&["\\sqcup"], 9, 13, true),
     (&["\\uplus"], 9, 13, true),
-    (&["\\wr"], 9, 13, true),
+    (&["\\wr"], 9, 14, false),
     (&["+"], 10, 10, true),
     (&["++"], 10, 10, true),
     (&["\\oplus", "(+)"], 10, 10, true),
@@ -76,17 +76,16 @@ pub static INFIX: &[Row] = &[
     (&["^", "^^"], 14, 14, false),
 ];
 
-// Ranges for SUBSET/UNION/DOMAIN and the non-associativity of `!!` follow the behaviour of
-// SANY (verified by differential testing), which differs from the printed table.
+// Mirrors tla2sany/parser/Operators.java (values / 10). `!!` and `%` are non-associative there.
 pub static PREFIX: &[Row] = &[
     (&["~", "\\lnot", "\\neg"], 4, 4, false),
     (&["ENABLED"], 4, 15, false),
     (&["UNCHANGED"], 4, 15, false),
     (&["[]"], 4, 15, false),
     (&["<>"], 4, 15, false),
-    (&["SUBSET"], 10, 13, false),
-    (&["UNION"], 10, 13, false),
-    (&["DOMAIN"], 10, 13, false),
+    (&["SUBSET"], 8, 8, false),
+    (&["UNION"], 8, 8, false),
+    (&["DOMAIN"], 9, 9, false),
     (&["-"], 12, 12, false),
 ];
 
@@ -109,4 +108,25 @@ pub fn prefix(s: &str) -> Option<OpInfo> {
 }
 pub fn postfix(s: &str) -> Option<OpInfo> {
     lookup(POSTFIX, s)
+}
+
+/// Which SANY behaviour to mirror.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Dialect {
+    /// Current SANY (precedence as documented in Lamport's *Summary of TLA+*:
+    /// SUBSET/UNION 8-8, DOMAIN 9-9).
+    #[default]
+    Current,
+    /// SANY releases up to at least 2.19 (Aug 2024): SUBSET/UNION/DOMAIN have range 10-13
+    /// (fixed upstream in commit 417491e, Nov 2026).
+    Sany2024,
+}
+
+pub fn prefix_for(d: Dialect, s: &str) -> Option<OpInfo> {
+    let mut i = prefix(s)?;
+    if d == Dialect::Sany2024 && matches!(s, "SUBSET" | "UNION" | "DOMAIN") {
+        i.lo = 10;
+        i.hi = 13;
+    }
+    Some(i)
 }
