@@ -349,3 +349,21 @@ fn unicode_operators_depend_on_dialect() {
         assert!(parse_expression_with(ok, Dialect::Sany2024).is_err(), "{ok} (2.19)");
     }
 }
+
+#[test]
+fn junction_lists_use_eight_column_tab_stops() {
+    let items = |body: &str| {
+        let m = parse_module(&format!("---- MODULE M ----\nA ==\n{body}\n====")).unwrap();
+        let UnitKind::OpDef { def, .. } = &m.units[0].kind else { panic!() };
+        let ExprKind::Junction { items, .. } = &def.body.kind else { panic!("{:?}", def.body) };
+        items.len()
+    };
+    // a tab and eight spaces are the same indentation
+    assert_eq!(items("\t/\\ TRUE\n        /\\ TRUE"), 2);
+    assert_eq!(items("  \t/\\ TRUE\n\t/\\ TRUE"), 2);
+    // the continuation is one character in, but to the right of the bullet
+    assert_eq!(items("    /\\ 1 =\n\t1\n    /\\ TRUE"), 2);
+    // spans still count characters
+    let m = parse_module("---- MODULE M ----\n\tA == 1\n====").unwrap();
+    assert_eq!(m.units[0].span.start.col, 2);
+}

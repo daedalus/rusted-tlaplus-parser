@@ -20,6 +20,9 @@ pub enum Tok {
 pub struct Token {
     pub tok: Tok,
     pub span: Span,
+    /// Column that junction-list alignment is judged by. Unlike `span.start.col` it advances to
+    /// the next multiple of 8 at a tab, as in SANY.
+    pub layout_col: usize,
 }
 
 const KEYWORDS: &[&str] = &[
@@ -64,7 +67,7 @@ pub fn tokenize_with(src: &str, module_mode: bool, unicode: bool) -> Vec<Token> 
     let (i, line) = if module_mode { find_module_start(src) } else { (0, 1) };
     let chars: Vec<char> = src.chars().collect();
     let offset = chars[..i].iter().map(|c| c.len_utf8()).sum();
-    Lexer { chars, i, pos: Pos { offset, line, col: 1 }, unicode }.run()
+    Lexer { chars, i, pos: Pos { offset, line, col: 1 }, layout_col: 1, unicode }.run()
 }
 
 struct Lexer {
@@ -72,6 +75,7 @@ struct Lexer {
     i: usize,
     /// Position of `chars[i]`.
     pos: Pos,
+    layout_col: usize,
     unicode: bool,
 }
 
@@ -87,8 +91,10 @@ impl Lexer {
             if c == '\n' {
                 self.pos.line += 1;
                 self.pos.col = 1;
+                self.layout_col = 1;
             } else {
                 self.pos.col += 1;
+                self.layout_col = if c == '\t' { self.layout_col.next_multiple_of(8) } else { self.layout_col } + 1;
             }
             self.pos.offset += c.len_utf8();
             self.i += 1;
@@ -144,13 +150,13 @@ impl Lexer {
         let mut out = Vec::new();
         loop {
             if let Err((msg, span)) = self.skip_trivia() {
-                out.push(Token { tok: Tok::Error(msg), span });
+                out.push(Token { tok: Tok::Error(msg), span, layout_col: self.layout_col });
                 break;
             }
             if self.peek().is_none() {
                 break;
             }
-            let start = self.pos;
+            let (start, layout_col) = (self.pos, self.layout_col);
             let tok = self.next_token();
             let end = self.pos;
             // `WF_vars` / `SF_vars` are two tokens: the fairness operator and its subscript.
@@ -158,15 +164,16 @@ impl Lexer {
                 Tok::Ident(w) if w.starts_with("WF_") || w.starts_with("SF_") => {
                     let mid = Pos { offset: start.offset + 3, line: start.line, col: start.col + 3 };
                     let kw = if w.starts_with("WF_") { "WF_" } else { "SF_" };
-                    out.push(Token { tok: Tok::Kw(kw), span: Span { start, end: mid } });
+                    out.push(Token { tok: Tok::Kw(kw), span: Span { start, end: mid }, layout_col });
                     if w.len() > 3 {
-                        out.push(Token { tok: Tok::Ident(w[3..].to_string()), span: Span { start: mid, end } });
+                        let tok = Tok::Ident(w[3..].to_string());
+                        out.push(Token { tok, span: Span { start: mid, end }, layout_col: layout_col + 3 });
                     }
                 }
-                tok => out.push(Token { tok, span: Span { start, end } }),
+                tok => out.push(Token { tok, span: Span { start, end }, layout_col }),
             }
         }
-        out.push(Token { tok: Tok::Eof, span: Span { start: self.pos, end: self.pos } });
+        out.push(Token { tok: Tok::Eof, span: Span { start: self.pos, end: self.pos }, layout_col: self.layout_col });
         out
     }
 

@@ -185,7 +185,7 @@ impl Parser {
     }
     /// True when the current token lies at or left of the innermost bullet column.
     fn at_boundary(&self) -> bool {
-        matches!(self.jstack.last(), Some(&c) if self.cur().span.start.col <= c)
+        matches!(self.jstack.last(), Some(&c) if self.cur().layout_col <= c)
     }
     fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> PResult<T>) -> Option<T> {
         let (pos, jl) = (self.pos, self.jstack.len());
@@ -516,7 +516,7 @@ impl Parser {
             _ => unreachable!(),
         };
         let kind = if canon == "/\\" { Junction::And } else { Junction::Or };
-        let col = first.span.start.col;
+        let col = first.layout_col;
         let mut items = Vec::new();
         loop {
             self.advance(); // the bullet
@@ -525,7 +525,7 @@ impl Parser {
             self.jstack.pop();
             items.push(item?);
             let t = self.cur();
-            let same = t.span.start.col == col
+            let same = t.layout_col == col
                 && matches!(&t.tok, Tok::Sym(s) if ops::infix(s).map(|i| i.canon) == Some(canon));
             if !same {
                 break;
