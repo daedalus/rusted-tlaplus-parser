@@ -972,20 +972,32 @@ impl Parser {
         if self.at_step_header() {
             return self.parse_expr(); // `c <- <1>2`, not the operator `<`
         }
-        if let Tok::Sym(s) = self.tok().clone() {
-            let infix_only = ops::infix(&s).is_some() && ops::prefix(&s).is_none();
-            let ambiguous = ops::prefix(&s).is_some() && ops::infix(&s).is_some();
+        let op = match self.tok() {
+            Tok::Sym(s) => s.clone(),
+            Tok::Kw(k) => (*k).to_string(),
+            _ => return self.parse_expr(),
+        };
+        if ops::prefix(&op).is_some() {
             let next_ends = self.is_sym_at(1, ",")
-                || matches!(self.tok_at(1), Tok::End | Tok::Eof | Tok::Sep | Tok::Kw(_))
+                || matches!(self.tok_at(1), Tok::End | Tok::Eof | Tok::Sep)
                 || (self.is_ident_at(1) && self.is_sym_at(2, "=="));
-            if infix_only || (ambiguous && next_ends) {
-                return self.spanned(|p| {
-                    p.advance();
-                    Ok(ExprKind::Ident(s))
+            if !next_ends {
+                // `F <- -1`, but not `F <- - LOCAL x == 1` or `F <- [] x(a) == 1`
+                let operand = self.attempt(|p| match p.parse_expr()? {
+                    _ if p.is_sym("==") => p.expected("an expression"),
+                    e => Ok(e),
                 });
+                if let Some(e) = operand {
+                    return Ok(e);
+                }
             }
+        } else if ops::infix(&op).is_none() {
+            return self.parse_expr();
         }
-        self.parse_expr()
+        self.spanned(|p| {
+            p.advance();
+            Ok(ExprKind::Ident(op))
+        })
     }
 
     // ---------- proofs ----------

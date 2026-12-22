@@ -62,3 +62,32 @@ before the label must satisfy `prec(stackOp, lastOp)`, otherwise the label would
   rejects it (4243).
 - SANY does not see a nested module from an `INSTANCE` inside `LET`. It looks for a file instead and
   usually reports a missing or redefined module. This crate finds the nested module.
+- For `RECURSIVE F(_, _)`, SANY means to reject a definition with operator parameters (4292), but
+  only looks at the last one. This crate accepts the same definitions.
+- SANY cannot parse `[A]_v` or `LET` in the head of a function definition, as in
+  `f[x \in [A]_v] == ...`. This crate accepts both.
+
+## Levels (`levelCheck` in `semantic/*Node.java`)
+- The level of an expression is computed with parameters taken as constants. Next to it SANY keeps
+  the parameters that raise it (`levelParams`) and what may be substituted for them: a highest level
+  per parameter (`levelConstraints`), and for operator parameters the level that each argument must
+  accept (`argLevelConstraints`) and which parameters occur in it (`argLevelParams`).
+- An error is not reported if the expressions involved already have errors.
+- `[]A` is only an error (4310) if `A` is an action that applies an operator; `[](LET ... IN A)` is
+  accepted. The same goes for `<>A` (4311).
+- `/\`, `\/`, `=>` and `<=>` may not mix actions with temporal formulas (4313), but `~`, `IF` and
+  `CASE` may.
+- The constants of a module without variables, whose definitions are all constant, can be replaced
+  by state functions or actions. In any other module they must be replaced by constants.
+- `INSTANCE M WITH F <- Op` requires that `Op(e)` only depends on the value of `e` (4244), which
+  excludes `'`, `ENABLED`, `UNCHANGED`, `[]` and operators that apply these to their parameter.
+- The definitions from a `RECURSIVE` declaration to the last operator it declares are checked twice,
+  first assuming that the declared operators are constant, then with the highest level found.
+
+### Deliberate differences
+- In the second pass SANY gives that highest level to *all* definitions in the section, including
+  `LET` definitions. It rejects `h'` in `RECURSIVE f(_)  h == x  f(n) == h' = f(n)`, although `h` is a
+  state function. This crate repeats the check until nothing changes, so each operator has its own
+  level.
+- SANY does not check the bodies of `LAMBDA`s in the second pass, so it can miss an error there.
+- Subexpression selectors (`Op!1!2`) are taken to be constants, so errors can be missed.

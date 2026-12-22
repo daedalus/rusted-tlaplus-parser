@@ -2,8 +2,8 @@
 //!
 //! The scoping rules are those of SANY's semantic pass (`tla2sany/semantic/Generator.java`):
 //! a name must be declared before it is used, and may not be declared again while it is in scope.
-//! Levels (constant, state, action, temporal), labels and the insides of subexpression selectors
-//! (`Op!1!2`) are not checked.
+//! Labels and the insides of subexpression selectors (`Op!1!2`) are not checked. See
+//! [`crate::levels`] for what comes next.
 use crate::ast::*;
 use crate::diag::{Code, Diagnostic};
 use crate::loader::Spec;
@@ -17,7 +17,7 @@ pub struct Location {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SymbolId(usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -78,6 +78,7 @@ pub struct Resolution {
     symbols: Vec<Symbol>,
     refs: HashMap<Location, SymbolId>,
     instances: HashMap<Location, Vec<(SymbolId, Substitution)>>,
+    module_symbols: HashMap<Location, Vec<SymbolId>>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -86,9 +87,20 @@ impl Resolution {
         &self.symbols[id.0]
     }
 
+    pub fn symbol_ids(&self) -> impl Iterator<Item = SymbolId> {
+        (0..self.symbols.len()).map(SymbolId)
+    }
+
+    /// The symbols at the top level of a module, including those it extends or imports. `name`
+    /// is the place of the name in the module's header.
+    pub fn module_symbols(&self, name: Location) -> &[SymbolId] {
+        self.module_symbols.get(&name).map_or(&[], Vec::as_slice)
+    }
+
     /// The symbol a node of `file` refers to. For an expression pass its span: identifiers,
     /// applications, qualified names and operator expressions refer to a symbol. For a name that
-    /// is declared, substituted for, or listed after `DEF`, pass the span of the [`Name`].
+    /// is declared, substituted for, or listed after `DEF`, pass the span of the [`Name`]; for a
+    /// named proof step, the span of the [`Step`].
     pub fn symbol_at(&self, file: usize, span: Span) -> Option<SymbolId> {
         self.refs.get(&Location { file, span }).copied()
     }
@@ -328,6 +340,8 @@ impl<'s> Resolver<'s> {
         self.finish_recursive();
         let scope = self.scopes.pop().unwrap();
         self.modules[index].parameter_free = !scope.order.iter().any(|(_, s)| is_module_parameter(self.sym(*s).kind));
+        let at = self.at(m.name.span);
+        self.out.module_symbols.insert(at, scope.order.iter().map(|(_, id)| *id).collect());
         self.modules[index].scope = scope;
         self.module = outer;
         index
@@ -485,10 +499,12 @@ impl<'s> Resolver<'s> {
             return Err(());
         }
         let declared = self.sym(old).params.len();
-        if declared != params.len() || params.iter().any(|a| *a != 0) {
+        // SANY only looks at the arity of the last parameter.
+        if declared != params.len() || params.last().is_some_and(|a| *a != 0) {
             let message = format!("`{key}` was declared RECURSIVE with {declared} expression parameter(s)");
             self.report(Code::RecursiveArity, name.span, message);
         }
+        self.out.symbols[old.0].params = params.to_vec();
         self.pending.remove(i);
         Ok(Some(old))
     }
@@ -1092,6 +1108,7 @@ impl<'s> Resolver<'s> {
                     self.not_expressions.insert(id, Code::StepAsExpression);
                 }
             }
+            self.refer(s.span, id);
             self.add(id, s.span);
         }
         let suffices = matches!(s.kind, StepKind::Suffices(_));
@@ -1129,9 +1146,9 @@ fn is_step_name(s: &str) -> bool {
 
 /// Whether SANY represents the expression as an operator application, which is everything but
 /// literals and `LET`. Undefined names are reported anyway.
-fn applies_operator(e: &Expr) -> bool {
+pub(crate) fn applies_operator(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Number(_) | ExprKind::Str(_) | ExprKind::Let { .. } | ExprKind::Label { .. } => false,
+        ExprKind::Number(_) | ExprKind::Str(_) | ExprKind::At | ExprKind::Let { .. } | ExprKind::Label { .. } => false,
         ExprKind::Paren(x) => applies_operator(x),
         _ => true,
     }

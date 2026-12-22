@@ -367,3 +367,18 @@ fn junction_lists_use_eight_column_tab_stops() {
     let m = parse_module("---- MODULE M ----\n\tA == 1\n====").unwrap();
     assert_eq!(m.units[0].span.start.col, 2);
 }
+
+#[test]
+fn operators_as_instance_substitutions() {
+    let value = |text: &str| {
+        let m = parse_module(&format!("---- MODULE M ----\nINSTANCE I WITH F <- {text}\n====")).unwrap();
+        let UnitKind::Instance { inst, .. } = &m.units[0].kind else { panic!() };
+        (inst.subs[0].1.to_string(), m.units.len())
+    };
+    assert_eq!(value("[]"), ("[]".into(), 1));
+    assert_eq!(value("UNCHANGED\nTHEOREM TRUE"), ("UNCHANGED".into(), 2));
+    assert_eq!(value("SUBSET\nx(a) == 1"), ("SUBSET".into(), 2));
+    assert_eq!(value("-\nx == 1"), ("-".into(), 2));
+    assert_eq!(value("SUBSET S").1, 1);
+    assert_eq!(value("SUBSET S").0, "SUBSET S");
+}

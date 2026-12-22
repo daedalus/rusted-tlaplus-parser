@@ -1,4 +1,4 @@
-//! Diagnostics produced while loading and resolving a specification.
+//! Diagnostics produced while loading and checking a specification.
 use crate::ast::Span;
 use std::fmt::{self, Display, Formatter};
 
@@ -51,6 +51,36 @@ pub enum Code {
     /// A theorem or step stating an `ASSUME`/`PROVE` used as an expression.
     AssumeProveAsExpression,
     IllegalHideFact,
+    /// An argument has a higher level than the operator allows, as in `(x')'`.
+    ArgumentLevel,
+    AssumptionNotConstant,
+    /// `INSTANCE M WITH F <- Op` where `Op(e)` depends on more than the value of `e`.
+    NonLeibnizSubstitution,
+    /// The level of an expression in `WITH` is too high.
+    SubstitutionLevel,
+    /// The module applies the operator to something of too high a level.
+    SubstitutedOperatorLevel,
+    /// The same, for an argument that is itself substituted.
+    SubstitutionCoparameterLevel,
+    /// An operator argument is applied to something of too high a level.
+    OperatorParameterLevel,
+    /// The same, for something that is itself an argument.
+    OperatorCoparameterLevel,
+    RecursivePrimesParameter,
+    /// `[]A` where `A` is an action not of the form `[A]_v`.
+    AlwaysAction,
+    /// `<>A` where `A` is an action not of the form `<<A>>_v`.
+    EventuallyAction,
+    LeadsToAction,
+    MixedActionTemporal,
+    /// A quantified temporal formula with a bound that is an action.
+    ActionBound,
+    TemporalBound,
+    /// A `TAKE`, `WITNESS` or `HAVE` that is not constant in the proof of a temporal formula.
+    TemporalGoalStep,
+    TemporalGoalCase,
+    TemporalPickBound,
+    TemporalNewBound,
 }
 
 impl Code {
@@ -97,6 +127,25 @@ impl Code {
             StepAsExpression => 4351,
             AssumeProveAsExpression => 4355,
             IllegalHideFact => 4357,
+            ArgumentLevel => 4205,
+            AssumptionNotConstant => 4206,
+            NonLeibnizSubstitution => 4244,
+            SubstitutionLevel => 4245,
+            SubstitutedOperatorLevel => 4246,
+            SubstitutionCoparameterLevel => 4247,
+            OperatorParameterLevel => 4272,
+            OperatorCoparameterLevel => 4273,
+            RecursivePrimesParameter => 4290,
+            AlwaysAction => 4310,
+            EventuallyAction => 4311,
+            LeadsToAction => 4312,
+            MixedActionTemporal => 4313,
+            ActionBound => 4314,
+            TemporalBound => 4315,
+            TemporalGoalStep => 4352,
+            TemporalGoalCase => 4353,
+            TemporalPickBound => 4354,
+            TemporalNewBound => 4356,
             AmbiguousName => 4800,
         })
     }

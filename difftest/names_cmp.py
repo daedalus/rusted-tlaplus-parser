@@ -1,4 +1,6 @@
-"""names_cmp.py NAMES_BIN CLASSPATH DIR [LIBDIR...]: compare name resolution with SANY.
+"""names_cmp.py [--levels] NAMES_BIN CLASSPATH DIR [LIBDIR...]: compare name resolution with SANY.
+
+With --levels, compare level checking too.
 
 CLASSPATH holds tla2tools.jar and the compiled SemV. Checks every DIR/*.tla whose name does not
 start with "Lib". Prints modules that only one side accepts ("verdict"), and modules both reject for
@@ -22,16 +24,17 @@ def run(cmd, files):
 
 
 def main():
-    binary, classpath, root, *libs = sys.argv[1:]
+    levels = [a for a in sys.argv[1:] if a == "--levels"]
+    binary, classpath, root, *libs = [a for a in sys.argv[1:] if a not in levels]
     root = os.path.abspath(root)
     files = [f for f in sorted(glob.glob(root + "/*.tla")) if not os.path.basename(f).startswith("Lib")]
     jobs = os.cpu_count() or 1
-    java = ["java", "-XX:+UseSerialGC", "-DTLA-Library=" + os.pathsep.join([root] + libs), "-cp", classpath, "SemV"]
+    java = ["java", "-XX:+UseSerialGC", "-DTLA-Library=" + os.pathsep.join([root] + libs), "-cp", classpath, "SemV"] + levels
     sany = {}
     with ThreadPoolExecutor(jobs) as pool:
         for part in pool.map(lambda i: run(java, files[i::jobs]), range(jobs)):
             sany.update(part)
-    ours = run([binary] + libs, files)
+    ours = run([binary] + levels + libs, files)
     count = collections.Counter()
     for f in files:
         s, o = sany.get(f, "missing"), ours.get(f, "missing")

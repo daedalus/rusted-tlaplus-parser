@@ -1,4 +1,4 @@
-use rusted_tlaplus_parser::{parse_module_with, resolve, Diagnostic, Dialect, Loader, UnitKind};
+use rusted_tlaplus_parser::{check_levels, parse_module_with, resolve, Diagnostic, Dialect, Loader, UnitKind};
 use std::io::Read;
 
 const USAGE: &str = "usage: rusted-tlaplus-parser [--ast|--fmt|--check] [--sany-2024] [-I dir]... <file.tla | ->";
@@ -53,7 +53,7 @@ fn read_stdin() -> std::io::Result<String> {
     std::io::stdin().read_to_string(&mut src).map(|_| src)
 }
 
-/// Loads the spec with everything it imports, resolves names and prints problems.
+/// Loads the spec with everything it imports, checks names and levels, and prints problems.
 fn check(loader: &Loader, path: &str) -> i32 {
     let loaded = if path == "-" {
         match read_stdin() {
@@ -67,7 +67,11 @@ fn check(loader: &Loader, path: &str) -> i32 {
         loader.load_file(path)
     };
     let diagnostics = match &loaded {
-        Ok(spec) => resolve(spec).diagnostics,
+        Ok(spec) => {
+            let names = resolve(spec);
+            let levels = if names.has_errors() { vec![] } else { check_levels(spec, &names).diagnostics };
+            names.diagnostics.into_iter().chain(levels).collect()
+        }
         Err(diagnostics) => diagnostics.clone(),
     };
     diagnostics.iter().for_each(|d| eprintln!("{d}"));

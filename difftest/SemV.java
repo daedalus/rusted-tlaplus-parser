@@ -7,7 +7,8 @@ import java.util.*;
 
 /**
  * Reads file paths from stdin and prints "<path> <verdict>", where the verdict is `ok`, `syntax`,
- * or the sorted, comma-separated codes of the errors SANY reports before level checking.
+ * or the sorted, comma-separated codes of the errors SANY reports. Levels are checked if the first
+ * argument is `--levels`.
  */
 public class SemV {
   static void collect(Errors e, Set<Integer> codes) {
@@ -29,7 +30,7 @@ public class SemV {
       try {
         SANY.frontEndInitialize();
         SANY.frontEndParse(spec, sink);
-        if (spec.parseErrors.isSuccess()) SANY.frontEndSemanticAnalysis(spec, sink, false); // no level check
+        if (spec.parseErrors.isSuccess()) SANY.frontEndSemanticAnalysis(spec, sink, a.length > 0 && a[0].equals("--levels"));
       } catch (Throwable t) {
         // errors are recorded in spec
       }

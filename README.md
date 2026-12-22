@@ -31,6 +31,7 @@ pretty-prints back to the same TLA+ text.
   values/arguments (`F(R, +)`), `LAMBDA`, and Unicode operator synonyms (`∧`, `≤`, `⊕`, …).
 - Source positions on every expression, unit, proof step and name (see [Source positions](#source-positions)).
 - Module loading and name resolution (see [Modules and names](#modules-and-names)).
+- Level checking (see [Levels](#levels)).
 - Zero runtime dependencies.
 
 ## SANY compatibility
@@ -100,8 +101,30 @@ assert_eq!(x.declared.unwrap().span.to_string(), "3:10-3:11");
   `Symbol::instance_of`. `Resolution::substitutions` tells what replaces each constant and variable.
 - Problems are reported as `Diagnostic`s with a position. `Code::sany` gives SANY's number for them.
 
-Not checked yet: levels (constant, state, action, temporal), labels, and what follows an operator
-name in a subexpression selector (`Op!1!2`).
+Not checked yet: labels, and what follows an operator name in a subexpression selector (`Op!1!2`).
+
+## Levels
+
+A TLA+ expression is a constant, a state function, an action or a temporal formula. `check_levels`
+computes this level for each expression and reports the ones that are used where their level is not
+allowed, such as `(x')'` or `[](x' = x + 1)`. Like SANY, it follows levels through definitions,
+operator arguments and `INSTANCE ... WITH`.
+
+```rust
+use rusted_tlaplus_parser::{check_levels, resolve, Code, Level, Loader, UnitKind};
+
+let src = "---- MODULE M ----\nVARIABLE x\nNext == x' = x\nBad == Next'\n====";
+let spec = Loader::new().load_source(src).unwrap();
+let names = resolve(&spec);
+assert!(!names.has_errors()); // required
+let levels = check_levels(&spec, &names);
+
+let UnitKind::OpDef { def, .. } = &spec.root().module.units[1].kind else { panic!() };
+assert_eq!(levels.expr(0, def.body.span), Some(Level::Action));
+assert_eq!(levels.diagnostics[0].code, Code::ArgumentLevel);
+assert_eq!(levels.diagnostics[0].to_string(),
+    "<input>:4:8: error: argument 1 of `'` has the level of an action, but at most a state function is allowed");
+```
 
 ## Command-line tool
 
@@ -113,7 +136,7 @@ rusted-tlaplus-parser [--ast|--fmt|--check] [--sany-2024] [-I dir]... <file.tla 
 
 - `--ast` prints the parsed AST (Debug format).
 - `--fmt` pretty-prints the parsed module.
-- `--check` also loads the imported modules and resolves all names; `-I` adds a library directory.
+- `--check` also loads the imported modules and checks names and levels; `-I` adds a library directory.
 - `--sany-2024` mirrors SANY ≤ 2.19 instead of the current SANY (see below).
 - no flag prints a one-line summary.
 
@@ -165,6 +188,17 @@ Name resolution, compared by verdict (accepted or rejected) with level checking 
 |-----|------:|-----------:|
 | `tlaplus/Examples`, with CommunityModules and the TLAPS library | 430 | 0 |
 | random modules (`difftest/gen_names.py`, seed 4) | 14,000 | 19, all [known differences](docs/SANY_NOTES.md#deliberate-differences) |
+
+The same with level checking turned on:
+
+| Set | Cases | Mismatches |
+|-----|------:|-----------:|
+| real specs: `tlaplus/Examples` | 430 | 0 |
+| random modules stressing levels | 18,000 | 131 |
+
+Of the 131, 108 are function definitions that SANY cannot parse, 20 are false alarms of SANY about
+`RECURSIVE` definitions, and 3 are errors in recursive definitions that SANY misses (see "Deliberate
+differences" in [`docs/SANY_NOTES.md`](docs/SANY_NOTES.md)).
 
 ## Example
 

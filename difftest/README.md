@@ -53,4 +53,17 @@ python3 names_cmp.py ../target/release/names pv:tla2tools.jar /tmp/names
 
 The specs under `tlatools/org.lamport.tlatools/test/tla2sany/semantic/error_corpus` in `tlaplus/tlaplus`
 have examples for each error code. For loading and names (42xx, 4350-4357) this crate reports the
-expected code on all of them, except two that it cannot parse yet (`E4244_*`: `F <- []`).
+expected code on all of them.
+
+## Round 6 (levels)
+- `SemV`, `names` and `names_cmp.py` take `--levels` as their first argument to check levels too.
+- `gen_levels.py DIR N SEED` writes random modules in which all names resolve and expressions
+  sometimes have the wrong level: temporal operators, operator arguments, `RECURSIVE`, `INSTANCE`
+  with substitutions, and proofs.
+
+```
+python3 gen_levels.py /tmp/levels 6000 1
+python3 names_cmp.py --levels ../target/release/names pv:tla2tools.jar /tmp/levels
+```
+
+This crate reports the expected code for all level errors in SANY's error corpus.
