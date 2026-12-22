@@ -37,3 +37,28 @@ before the label must satisfy `prec(stackOp, lastOp)`, otherwise the label would
   but prefix operators are accepted as operator *arguments* (`F(DOMAIN, 1)`).
 - Unicode: only the operator synonyms in `Operators.java` (generated into `src/unicode.rs`).
 - Proof keywords (`BY`, `QED`, `NEW`, `STATE`, `LAMBDA`, ...) are reserved.
+
+## Names and modules (`semantic/Generator.java`, `SymbolTable.java`, `Context.java`, `modanalyzer/`)
+- Units are processed in order; a name must be declared before use. Nothing can be shadowed, not
+  even by a bound variable, so a clash with any enclosing scope is an error.
+- Two *imported* definitions of one name are only a warning (the first is used), and nothing at all
+  if both come from the same definition. Through `EXTENDS`, a clash between a declaration and a
+  definition is an error (4224).
+- A function is visible in its body but not in its domains. An operator is visible in its body only
+  if declared `RECURSIVE`, and must then be defined at the same `LET` level.
+- All domains of a quantifier are resolved before any of its variables are declared.
+- `INSTANCE` replaces a parameter `X` not listed in `WITH` by whatever `X` means at that point,
+  including the parameters of `I(X) == INSTANCE M`. An unnamed `INSTANCE` of a module without
+  constants and variables imports the original definitions; otherwise it makes new ones.
+- `NEW` names of a step's `ASSUME` are visible in its proof; those of `SUFFICES` in the steps after
+  it instead. `PICK` names are visible in the steps after it, not in its own proof.
+- A file may hold more modules after the root module. SANY looks there last, and cuts such a module
+  off at the first line starting with `====`.
+
+### Deliberate differences
+- `CONSTANT c` in `M`, and `c(_)` in scope: SANY rejects `INSTANCE M WITH c <- 1`, because it
+  builds the default `c <- c` before looking at `WITH`. This crate accepts it.
+- Without the `WITH`, SANY accepts it if that `c(_)` is an operator parameter; this crate always
+  rejects it (4243).
+- SANY does not see a nested module from an `INSTANCE` inside `LET`. It looks for a file instead and
+  usually reports a missing or redefined module. This crate finds the nested module.

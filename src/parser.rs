@@ -969,6 +969,9 @@ impl Parser {
         if self.is_kw("LAMBDA") {
             return self.spanned(Self::parse_lambda);
         }
+        if self.at_step_header() {
+            return self.parse_expr(); // `c <- <1>2`, not the operator `<`
+        }
         if let Tok::Sym(s) = self.tok().clone() {
             let infix_only = ops::infix(&s).is_some() && ops::prefix(&s).is_none();
             let ambiguous = ops::prefix(&s).is_some() && ops::infix(&s).is_some();
@@ -1119,12 +1122,23 @@ impl Parser {
     }
 
     fn parse_assume_item(&mut self) -> PResult<Assume> {
-        if !self.is_kw("NEW") {
-            return Ok(Assume::Fact(self.parse_expr()?));
+        // An assumption may itself be an ASSUME/PROVE, optionally with a label.
+        if matches!(self.tok_at(2), Tok::Kw(k) if *k == "ASSUME") && self.is_sym_at(1, "::") {
+            let start = self.start();
+            let label = self.expect_ident()?;
+            self.advance();
+            let label = Box::new(Expr { span: label.span, kind: ExprKind::Ident(label.text) });
+            let body = Box::new(self.parse_assertion()?);
+            return Ok(Assume::Fact(Expr { kind: ExprKind::Label { label, body }, span: self.span_from(start) }));
         }
-        self.advance();
+        let is_kind = |t: &Tok| matches!(t, Tok::Kw("CONSTANT" | "VARIABLE" | "STATE" | "ACTION" | "TEMPORAL"));
+        if self.is_kw("NEW") {
+            self.advance();
+        } else if !is_kind(self.tok()) {
+            return Ok(Assume::Fact(self.parse_assertion()?));
+        }
         let kind = match self.tok() {
-            Tok::Kw(k) if matches!(*k, "CONSTANT" | "VARIABLE" | "STATE" | "ACTION" | "TEMPORAL") => {
+            t @ Tok::Kw(k) if is_kind(t) => {
                 let k = (*k).to_string();
                 self.advance();
                 Some(k)
@@ -1143,6 +1157,13 @@ impl Parser {
     }
 
     fn parse_def_name(&mut self) -> PResult<Name> {
+        // A step that makes definitions: `DEF <1>2`.
+        if self.at_step_header() {
+            let step = self.parse_fact()?;
+            if let ExprKind::Ident(text) = step.kind {
+                return Ok(Name { text, span: step.span });
+            }
+        }
         let mut name = match self.tok().clone() {
             Tok::Ident(n) => self.name_here(n),
             Tok::Sym(s) if ops::infix(&s).is_some() || ops::prefix(&s).is_some() || ops::postfix(&s).is_some() => {
@@ -1358,7 +1379,7 @@ impl Parser {
             Some("DEFINE") => {
                 self.advance();
                 let mut defs = Vec::new();
-                while self.starts_definition() {
+                while self.starts_definition() && !self.is_kw("RECURSIVE") {
                     defs.push(self.parse_nested_def()?);
                 }
                 if defs.is_empty() {

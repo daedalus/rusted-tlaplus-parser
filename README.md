@@ -30,6 +30,7 @@ pretty-prints back to the same TLA+ text.
 - Labels (`Name :: expr`), `Op!2!3!(q)` sub-expression selectors, operator symbols as
   values/arguments (`F(R, +)`), `LAMBDA`, and Unicode operator synonyms (`∧`, `≤`, `⊕`, …).
 - Source positions on every expression, unit, proof step and name (see [Source positions](#source-positions)).
+- Module loading and name resolution (see [Modules and names](#modules-and-names)).
 - Zero runtime dependencies.
 
 ## SANY compatibility
@@ -71,16 +72,48 @@ assert_eq!(def.body.span.text(src), "x' = x + 1");
 
 `==` on AST nodes compares structure and ignores positions.
 
+## Modules and names
+
+`Loader` finds and parses everything a specification imports with `EXTENDS` and `INSTANCE`, and
+`resolve` links each name to its declaration, following the scoping rules of SANY:
+
+```rust
+use rusted_tlaplus_parser::{resolve, Loader, SymbolKind, UnitKind};
+
+let src = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nInit == x\n====";
+let spec = Loader::new().load_source(src).unwrap(); // or .load_file("M.tla")
+let names = resolve(&spec);
+assert!(names.diagnostics.is_empty());
+
+let root = spec.files.len() - 1; // a file comes after the files it imports
+let UnitKind::OpDef { def, .. } = &spec.root().module.units[1].kind else { panic!() };
+let x = names.symbol(names.symbol_at(root, def.body.span).unwrap());
+assert_eq!(x.kind, SymbolKind::Variable);
+assert_eq!(x.declared.unwrap().span.to_string(), "3:10-3:11");
+```
+
+- Modules are searched for among nested modules, sources passed to `Loader::module_source`, the
+  directory of the root file, directories passed to `Loader::library_dir`, the bundled standard
+  modules, and modules written after the root module in the same file. The CommunityModules and
+  TLAPS libraries are not bundled; pass their directories.
+- `INSTANCE` creates a symbol for each imported definition (`I!Op`), linked to the original by
+  `Symbol::instance_of`. `Resolution::substitutions` tells what replaces each constant and variable.
+- Problems are reported as `Diagnostic`s with a position. `Code::sany` gives SANY's number for them.
+
+Not checked yet: levels (constant, state, action, temporal), labels, and what follows an operator
+name in a subexpression selector (`Op!1!2`).
+
 ## Command-line tool
 
 The crate ships a small CLI (the default binary):
 
 ```
-rusted-tlaplus-parser [--ast|--fmt] [--sany-2024] <file.tla | ->
+rusted-tlaplus-parser [--ast|--fmt|--check] [--sany-2024] [-I dir]... <file.tla | ->
 ```
 
 - `--ast` prints the parsed AST (Debug format).
 - `--fmt` pretty-prints the parsed module.
+- `--check` also loads the imported modules and resolves all names; `-I` adds a library directory.
 - `--sany-2024` mirrors SANY ≤ 2.19 instead of the current SANY (see below).
 - no flag prints a one-line summary.
 
@@ -126,6 +159,13 @@ Parse-level accept/reject verdicts (and expression tree shapes, for 400+ cases) 
 (For real specs, modules that are not on SANY's path were replaced by empty stub modules, which
 cannot change syntax.)
 
+Name resolution, compared by verdict (accepted or rejected) with level checking turned off in SANY:
+
+| Set | Cases | Different verdict |
+|-----|------:|-----------:|
+| `tlaplus/Examples`, with CommunityModules and the TLAPS library | 430 | 0 |
+| random modules (`difftest/gen_names.py`, seed 4) | 14,000 | 19, all [known differences](docs/SANY_NOTES.md#deliberate-differences) |
+
 ## Example
 
 ```rust
@@ -140,4 +180,5 @@ println!("{e}");
 
 ## License
 
-MIT
+MIT. The standard modules in `src/std` come from the TLA+ tools, also under the MIT licence
+(`src/std/LICENSE`).

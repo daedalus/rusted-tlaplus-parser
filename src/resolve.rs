@@ -1,0 +1,1168 @@
+//! Name resolution: links every name in a loaded [`Spec`] to its declaration.
+//!
+//! The scoping rules are those of SANY's semantic pass (`tla2sany/semantic/Generator.java`):
+//! a name must be declared before it is used, and may not be declared again while it is in scope.
+//! Levels (constant, state, action, temporal), labels and the insides of subexpression selectors
+//! (`Op!1!2`) are not checked.
+use crate::ast::*;
+use crate::diag::{Code, Diagnostic};
+use crate::loader::Spec;
+use crate::ops;
+use std::collections::{HashMap, HashSet};
+
+/// A place in a [`Spec`]; `file` indexes [`Spec::files`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Location {
+    pub file: usize,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SymbolId(usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SymbolKind {
+    /// Part of the language, e.g. `TRUE`, `=` or `ENABLED`. `+` is not: it comes from `Naturals`.
+    Builtin,
+    Constant,
+    Variable,
+    /// An operator parameter or a bound variable.
+    Param,
+    /// An operator or function definition.
+    Operator,
+    /// `I == INSTANCE M`; its operators are separate symbols named `I!Op`.
+    Instance,
+    Theorem,
+    Assumption,
+    /// `NEW ...` in an `ASSUME`.
+    NewConstant,
+    NewVariable,
+    NewState,
+    NewAction,
+    NewTemporal,
+    /// A named proof step, `<1>2`.
+    Step,
+    /// A nested module.
+    Module,
+}
+
+#[derive(Debug, Clone)]
+pub struct Symbol {
+    /// Canonical spelling (see [`ops::canonical`]); unary minus is `-.`.
+    pub name: String,
+    pub kind: SymbolKind,
+    /// The arity of each parameter: `[0, 2]` for `F(x, G(_, _))`.
+    pub params: Vec<usize>,
+    /// Number of arguments of a function defined with `f[x \in S] == ...`.
+    pub fn_args: Option<usize>,
+    pub local: bool,
+    /// Where the name is declared. For a symbol obtained through `INSTANCE`, the `INSTANCE` unit.
+    /// `None` for built-in symbols.
+    pub declared: Option<Location>,
+    /// For a symbol obtained through `INSTANCE`, the definition in the instantiated module.
+    pub instance_of: Option<SymbolId>,
+    module: usize,
+}
+
+/// What replaces a constant or variable of an instantiated module.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Substitution {
+    /// The expression at this index of [`Instance::subs`].
+    Explicit(usize),
+    /// Not mentioned in `WITH`: the symbol of the same name where the `INSTANCE` appears.
+    Implicit(SymbolId),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Resolution {
+    symbols: Vec<Symbol>,
+    refs: HashMap<Location, SymbolId>,
+    instances: HashMap<Location, Vec<(SymbolId, Substitution)>>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl Resolution {
+    pub fn symbol(&self, id: SymbolId) -> &Symbol {
+        &self.symbols[id.0]
+    }
+
+    /// The symbol a node of `file` refers to. For an expression pass its span: identifiers,
+    /// applications, qualified names and operator expressions refer to a symbol. For a name that
+    /// is declared, substituted for, or listed after `DEF`, pass the span of the [`Name`].
+    pub fn symbol_at(&self, file: usize, span: Span) -> Option<SymbolId> {
+        self.refs.get(&Location { file, span }).copied()
+    }
+
+    /// The substitutions made by the `INSTANCE` whose unit has this span: one for each constant
+    /// and variable of the instantiated module.
+    pub fn substitutions(&self, file: usize, unit: Span) -> Option<&[(SymbolId, Substitution)]> {
+        self.instances.get(&Location { file, span: unit }).map(Vec::as_slice)
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics.iter().any(Diagnostic::is_error)
+    }
+}
+
+/// Resolves all names in `spec`. Problems are listed in [`Resolution::diagnostics`].
+pub fn resolve(spec: &Spec) -> Resolution {
+    let mut r = Resolver {
+        spec,
+        file: 0,
+        out: Resolution::default(),
+        scopes: vec![Scope::default()],
+        modules: Vec::new(),
+        external: HashMap::new(),
+        module: 0,
+        except_depth: 0,
+        let_depth: 0,
+        pending: Vec::new(),
+        proof_levels: Vec::new(),
+        not_expressions: HashMap::new(),
+        define_steps: HashSet::new(),
+    };
+    for (name, arity) in BUILTINS {
+        let symbol = r.new_symbol(name, SymbolKind::Builtin, vec![0; *arity], None);
+        r.scopes[0].insert(name.to_string(), symbol);
+    }
+    for (i, f) in spec.files.iter().enumerate() {
+        r.file = i;
+        let module = r.module(&f.module);
+        r.external.insert(f.module.name.text.clone(), module);
+    }
+    r.out
+}
+
+const BUILTINS: &[(&str, usize)] = &[
+    ("STRING", 0), ("FALSE", 0), ("TRUE", 0), ("BOOLEAN", 0), ("=", 2), ("/=", 2), ("'", 1), ("\\lnot", 1),
+    ("\\land", 2), ("\\lor", 2), ("\\equiv", 2), ("=>", 2), ("SUBSET", 1), ("UNION", 1), ("DOMAIN", 1),
+    ("\\subseteq", 2), ("\\in", 2), ("\\notin", 2), ("\\", 2), ("\\intersect", 2), ("\\union", 2),
+    ("\\times", 2), ("~>", 2), ("[]", 1), ("<>", 1), ("ENABLED", 1), ("UNCHANGED", 1), ("\\cdot", 2), ("-+->", 2),
+];
+
+/// Nested modules share the scope map with other symbols but live in their own namespace.
+fn module_key(name: &str) -> String {
+    format!("MODULE {name}")
+}
+
+fn is_operator_symbol(s: &str) -> bool {
+    ops::infix(s).is_some() || ops::prefix(s).is_some() || ops::postfix(s).is_some() || s == "-."
+}
+
+#[derive(Debug, Clone, Default)]
+struct Scope {
+    by_name: HashMap<String, SymbolId>,
+    /// In declaration order, so that importers see symbols in a fixed order.
+    order: Vec<(String, SymbolId)>,
+}
+
+impl Scope {
+    fn insert(&mut self, name: String, id: SymbolId) {
+        self.order.push((name.clone(), id));
+        self.by_name.insert(name, id);
+    }
+}
+
+struct ResolvedModule {
+    scope: Scope,
+    /// Declares (or inherits) no constants or variables, so `INSTANCE` leaves it unchanged.
+    parameter_free: bool,
+}
+
+/// A `RECURSIVE` declaration still waiting for its definition.
+struct Pending {
+    symbol: SymbolId,
+    let_depth: usize,
+}
+
+/// How a name is being used, which decides what it may refer to.
+#[derive(Clone, Copy, PartialEq)]
+enum Use {
+    Expr,
+    /// As an operator argument with this many parameters.
+    Operator(usize),
+    /// In `BY`, `USE` or `HIDE`.
+    Fact,
+}
+
+type Args<'e> = Option<&'e [Expr]>;
+
+struct Resolver<'s> {
+    spec: &'s Spec,
+    file: usize,
+    out: Resolution,
+    /// Innermost scope last; the first one holds the built-in symbols.
+    scopes: Vec<Scope>,
+    modules: Vec<ResolvedModule>,
+    external: HashMap<String, usize>,
+    /// The module being resolved.
+    module: usize,
+    /// Number of enclosing `EXCEPT` values (and proof steps) that give `@` a meaning.
+    except_depth: usize,
+    let_depth: usize,
+    pending: Vec<Pending>,
+    proof_levels: Vec<i64>,
+    /// Theorems and steps that do not stand for an expression, and why.
+    not_expressions: HashMap<SymbolId, Code>,
+    /// `DEFINE` steps, which may appear after `DEF`.
+    define_steps: HashSet<SymbolId>,
+}
+
+impl<'s> Resolver<'s> {
+    // ---------- symbols and scopes ----------
+    fn report(&mut self, code: Code, span: Span, message: String) {
+        let path = self.spec.files[self.file].path.clone();
+        self.out.diagnostics.push(Diagnostic { code, message, path, span: Some(span) });
+    }
+
+    fn at(&self, span: Span) -> Location {
+        Location { file: self.file, span }
+    }
+
+    fn new_symbol(&mut self, name: &str, kind: SymbolKind, params: Vec<usize>, span: Option<Span>) -> SymbolId {
+        let declared = span.map(|s| self.at(s));
+        let module = self.module;
+        let name = name.to_string();
+        self.out.symbols.push(Symbol {
+            name, kind, params, fn_args: None, local: false, declared, instance_of: None, module,
+        });
+        SymbolId(self.out.symbols.len() - 1)
+    }
+
+    fn sym(&self, id: SymbolId) -> &Symbol {
+        &self.out.symbols[id.0]
+    }
+
+    fn lookup(&self, name: &str) -> Option<SymbolId> {
+        self.scopes.iter().rev().find_map(|s| s.by_name.get(name)).copied()
+    }
+
+    fn refer(&mut self, span: Span, id: SymbolId) {
+        let at = self.at(span);
+        self.out.refs.insert(at, id);
+    }
+
+    fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.scopes.push(Scope::default());
+        let r = f(self);
+        self.scopes.pop();
+        r
+    }
+
+    /// "`x` is already declared at ..."
+    fn conflict(&self, name: &str, with: SymbolId) -> String {
+        match self.sym(with).declared {
+            Some(l) => format!("`{name}` is already declared at {}:{}", self.spec.files[l.file].path, l.span.start),
+            None => format!("`{name}` is a built-in operator and cannot be redefined"),
+        }
+    }
+
+    /// The definition a symbol was ultimately copied from.
+    fn source(&self, mut id: SymbolId) -> SymbolId {
+        while let Some(s) = self.sym(id).instance_of {
+            id = s;
+        }
+        id
+    }
+
+    /// SANY's `sameOriginallyDefinedInModule`: the same thing imported twice.
+    fn same_origin(&self, a: SymbolId, b: SymbolId) -> bool {
+        class(self.sym(a).kind) == class(self.sym(b).kind)
+            && match class(self.sym(a).kind) {
+                Class::Declaration => self.sym(a).module == self.sym(b).module,
+                _ => self.source(a) == self.source(b),
+            }
+    }
+
+    /// Adds a symbol to the innermost scope unless its name is taken (SANY's `addSymbol`).
+    fn add(&mut self, id: SymbolId, span: Span) {
+        let name = self.sym(id).name.clone();
+        let Some(old) = self.lookup(&name) else {
+            self.scopes.last_mut().unwrap().insert(name, id);
+            return;
+        };
+        if old == id {
+            return;
+        }
+        let (new_kind, old_kind) = (self.sym(id).kind, self.sym(old).kind);
+        let states_no_fact = |id| self.not_expressions.get(&id) == Some(&Code::StepAsFact);
+        let same_shape = same_kind(new_kind, old_kind)
+            && states_no_fact(id) == states_no_fact(old)
+            && self.sym(id).params.len() == self.sym(old).params.len();
+        if old_kind == SymbolKind::Builtin {
+            self.report(Code::BuiltinRedefined, span, self.conflict(&name, old));
+        } else if new_kind == SymbolKind::Param || !same_shape {
+            self.report(Code::SymbolRedefined, span, self.conflict(&name, old));
+        } else if !self.same_origin(id, old) || self.sym(id).declared == Some(self.at(span)) && self.sym(id).instance_of.is_none() {
+            let message = format!("{}; this declaration is ignored", self.conflict(&name, old));
+            self.report(Code::AmbiguousName, span, message);
+        }
+    }
+
+    fn declare(&mut self, name: &Name, kind: SymbolKind, params: Vec<usize>) -> SymbolId {
+        let id = self.new_symbol(ops::canonical(name), kind, params, Some(name.span));
+        self.refer(name.span, id);
+        self.add(id, name.span);
+        id
+    }
+
+    fn declare_op(&mut self, d: &OpDecl, kind: SymbolKind) -> SymbolId {
+        self.declare(&d.name, kind, vec![0; d.arity])
+    }
+
+    fn declare_params(&mut self, params: &[OpDecl]) -> Vec<usize> {
+        params.iter().for_each(|p| {
+            self.declare_op(p, SymbolKind::Param);
+        });
+        params.iter().map(|p| p.arity).collect()
+    }
+
+    // ---------- modules ----------
+    fn module(&mut self, m: &Module) -> usize {
+        let index = self.modules.len();
+        self.modules.push(ResolvedModule { scope: Scope::default(), parameter_free: true });
+        let outer = std::mem::replace(&mut self.module, index);
+        self.scopes.push(Scope::default());
+        m.extends.iter().for_each(|e| self.extend(e));
+        m.units.iter().for_each(|u| self.top_level_unit(u));
+        self.finish_recursive();
+        let scope = self.scopes.pop().unwrap();
+        self.modules[index].parameter_free = !scope.order.iter().any(|(_, s)| is_module_parameter(self.sym(*s).kind));
+        self.modules[index].scope = scope;
+        self.module = outer;
+        index
+    }
+
+    fn find_module(&mut self, name: &Name) -> Option<usize> {
+        if let Some(id) = self.lookup(&module_key(name)) {
+            self.refer(name.span, id);
+            // A nested module's symbol is created after the module, so it records its index.
+            return Some(self.sym(id).module);
+        }
+        let found = self.external.get(&name.text).copied();
+        if found.is_none() {
+            self.report(Code::ModuleNotFound, name.span, format!("cannot find module `{name}`"));
+        }
+        found
+    }
+
+    /// Merges the public symbols of an extended module into this one (SANY's `mergeExtendContext`).
+    fn extend(&mut self, name: &Name) {
+        let Some(module) = self.find_module(name) else { return };
+        for (key, id) in self.modules[module].scope.order.clone() {
+            if self.sym(id).local {
+                continue;
+            }
+            let top = self.scopes.last_mut().unwrap();
+            let Some(&old) = top.by_name.get(&key) else {
+                top.insert(key, id);
+                continue;
+            };
+            if old == id {
+                continue;
+            }
+            let message = format!("extending `{name}`: {}", self.conflict(&key, old));
+            if class(self.sym(old).kind) != class(self.sym(id).kind) {
+                self.report(Code::ExtendsConflict, name.span, message);
+            } else if !self.same_origin(old, id) {
+                self.report(Code::AmbiguousName, name.span, format!("{message}; that one is used"));
+            }
+        }
+    }
+
+    fn top_level_unit(&mut self, u: &Unit) {
+        let declaration = match &u.kind {
+            UnitKind::Variables(_) => Some("a VARIABLE declaration"),
+            UnitKind::Constants(_) => Some("a CONSTANT declaration"),
+            UnitKind::Module(_) => Some("a nested module"),
+            UnitKind::Theorem { .. } => Some("a theorem"),
+            UnitKind::Assume { .. } => Some("an assumption"),
+            UnitKind::Use { .. } => Some("USE or HIDE"),
+            _ => None,
+        };
+        if let (Some(what), false) = (declaration, self.pending.is_empty()) {
+            let message = format!("{what} cannot appear between a RECURSIVE declaration and its definition");
+            self.report(Code::IllegalInRecursiveSection, u.span, message);
+        }
+        match &u.kind {
+            UnitKind::Constants(ds) => ds.iter().for_each(|d| {
+                self.declare_op(d, SymbolKind::Constant);
+            }),
+            UnitKind::Variables(vs) => vs.iter().for_each(|v| {
+                self.declare(v, SymbolKind::Variable, vec![]);
+            }),
+            UnitKind::Assume { name, expr } => {
+                self.expr(expr);
+                if let Some(n) = name {
+                    self.declare(n, SymbolKind::Assumption, vec![]);
+                }
+            }
+            UnitKind::Theorem { name, expr, proof, .. } => {
+                let assumed = self.assertion(expr);
+                if let Some(n) = name {
+                    let id = self.declare(n, SymbolKind::Theorem, vec![]);
+                    if matches!(expr.kind, ExprKind::AssumeProve { .. }) {
+                        self.not_expressions.insert(id, Code::AssumeProveAsExpression);
+                    }
+                }
+                self.scopes.push(assumed);
+                proof.iter().for_each(|p| self.proof(p));
+                self.scopes.pop();
+            }
+            UnitKind::Use { hide, clause } => self.clause(clause, *hide),
+            UnitKind::Module(m) => {
+                let index = self.module(m);
+                let id = self.new_symbol(&module_key(&m.name), SymbolKind::Module, vec![], Some(m.name.span));
+                self.out.symbols[id.0].module = index;
+                self.refer(m.name.span, id);
+                if let Some(old) = self.lookup(&module_key(&m.name)) {
+                    let message = self.conflict(&format!("module {}", m.name), old);
+                    self.report(Code::ModuleRedefined, m.name.span, message);
+                } else if self.external.contains_key(&m.name.text) {
+                    let message = format!("module `{}` has the same name as another module of this specification", m.name);
+                    self.report(Code::ModuleRedefined, m.name.span, message);
+                } else {
+                    self.scopes.last_mut().unwrap().insert(module_key(&m.name), id);
+                }
+            }
+            _ => self.definition(u, true),
+        }
+    }
+
+    // ---------- definitions ----------
+    /// A unit that may also occur in `LET` or `DEFINE`.
+    fn definition(&mut self, u: &Unit, top_level: bool) {
+        match &u.kind {
+            UnitKind::OpDef { local, def } => {
+                self.scopes.push(Scope::default());
+                let params = self.declare_params(&def.params);
+                let recursive = self.begin_definition(&def.name, &params);
+                self.expr(&def.body);
+                self.scopes.pop();
+                self.end_definition(&def.name, params, None, *local, recursive);
+            }
+            UnitKind::FnDef { local, name, bounds, body } => {
+                self.scopes.push(Scope::default());
+                self.bounds(bounds);
+                let recursive = self.begin_definition(name, &[]);
+                let scope = self.scopes.pop().unwrap();
+                // Unlike an operator, a function is visible in its own body.
+                let id = self.end_definition(name, vec![], None, *local, recursive);
+                self.scopes.push(scope);
+                self.expr(body);
+                self.scopes.pop();
+                if let Some(id) = id {
+                    let args = bounds.iter().flat_map(|b| &b.names).count();
+                    self.out.symbols[id.0].fn_args = Some(args);
+                }
+            }
+            UnitKind::Recursive(ds) => {
+                for d in ds {
+                    let id = self.declare_op(d, SymbolKind::Operator);
+                    self.pending.push(Pending { symbol: id, let_depth: self.let_depth });
+                }
+            }
+            UnitKind::NamedInstance { local, name, params, inst } => self.named_instance(u.span, *local, name, params, inst),
+            UnitKind::Instance { local, inst } => self.unnamed_instance(u.span, *local, inst, top_level),
+            _ => unreachable!("not a definition"),
+        }
+    }
+
+    /// Checks that `name` may be defined here. If a `RECURSIVE` declaration is waiting for this
+    /// definition, returns its symbol; the error case is `Err`.
+    fn begin_definition(&mut self, name: &Name, params: &[usize]) -> Result<Option<SymbolId>, ()> {
+        let key = ops::canonical(name).to_string();
+        let Some(old) = self.lookup(&key) else { return Ok(None) };
+        let Some(i) = self.pending.iter().position(|p| p.symbol == old) else {
+            let builtin = self.sym(old).kind == SymbolKind::Builtin;
+            let code = if builtin { Code::BuiltinRedefined } else { Code::SymbolRedefined };
+            self.report(code, name.span, self.conflict(&key, old));
+            return Err(());
+        };
+        if self.pending[i].let_depth != self.let_depth {
+            let message = format!("`{key}` must be defined at the same LET level as its RECURSIVE declaration");
+            self.report(Code::RecursiveWrongLevel, name.span, message);
+            return Err(());
+        }
+        let declared = self.sym(old).params.len();
+        if declared != params.len() || params.iter().any(|a| *a != 0) {
+            let message = format!("`{key}` was declared RECURSIVE with {declared} expression parameter(s)");
+            self.report(Code::RecursiveArity, name.span, message);
+        }
+        self.pending.remove(i);
+        Ok(Some(old))
+    }
+
+    fn end_definition(
+        &mut self, name: &Name, params: Vec<usize>, fn_args: Option<usize>, local: bool,
+        begun: Result<Option<SymbolId>, ()>,
+    ) -> Option<SymbolId> {
+        let id = match begun {
+            Err(()) => return None,
+            Ok(Some(id)) => {
+                let declared = self.at(name.span);
+                self.out.symbols[id.0].declared = Some(declared);
+                self.refer(name.span, id);
+                id
+            }
+            Ok(None) => {
+                let id = self.new_symbol(ops::canonical(name), SymbolKind::Operator, vec![], Some(name.span));
+                self.refer(name.span, id);
+                self.scopes.last_mut().unwrap().insert(ops::canonical(name).to_string(), id);
+                id
+            }
+        };
+        let symbol = &mut self.out.symbols[id.0];
+        symbol.params = params;
+        symbol.fn_args = fn_args;
+        symbol.local = local;
+        Some(id)
+    }
+
+    /// Reports `RECURSIVE` declarations of the current LET level that were never defined.
+    fn finish_recursive(&mut self) {
+        let depth = self.let_depth;
+        let (undefined, rest) = std::mem::take(&mut self.pending).into_iter().partition(|p| p.let_depth == depth);
+        self.pending = rest;
+        let undefined: Vec<Pending> = undefined;
+        for p in undefined {
+            let s = self.sym(p.symbol);
+            let (name, span) = (s.name.clone(), s.declared.unwrap().span);
+            self.report(Code::RecursiveUndefined, span, format!("`{name}` is declared RECURSIVE but never defined"));
+        }
+    }
+
+    // ---------- INSTANCE ----------
+    /// Checks the `WITH` clause and records what replaces each parameter of the module.
+    fn substitutions(&mut self, unit: Span, inst: &Instance) -> Option<usize> {
+        let Some(module) = self.find_module(&inst.module) else {
+            inst.subs.iter().for_each(|(_, e)| self.lenient_arg(e));
+            return None;
+        };
+        let mut chosen: HashMap<SymbolId, Substitution> = HashMap::new();
+        for (i, (target, value)) in inst.subs.iter().enumerate() {
+            let found = self.modules[module].scope.by_name.get(ops::canonical(target)).copied();
+            let Some(id) = found.filter(|id| is_module_parameter(self.sym(*id).kind)) else {
+                let message = format!("`{target}` is not a constant or variable of module `{}`", inst.module);
+                self.report(Code::IllegalSubstitutionTarget, target.span, message);
+                self.lenient_arg(value);
+                continue;
+            };
+            self.refer(target.span, id);
+            if chosen.insert(id, Substitution::Explicit(i)).is_some() {
+                self.report(Code::DuplicateSubstitution, target.span, format!("`{target}` is substituted more than once"));
+            }
+            match self.sym(id).params.len() {
+                0 => self.expr(value),
+                n => self.operator_value(value, n, Code::SubstitutionArity, Code::SubstitutionArity, target),
+            }
+        }
+        let mut all = Vec::new();
+        for (name, id) in self.modules[module].scope.order.clone() {
+            if !is_module_parameter(self.sym(id).kind) {
+                continue;
+            }
+            if let Some(s) = chosen.get(&id) {
+                all.push((id, *s));
+            } else if let Some(here) = self.lookup(&name) {
+                let (want, got) = (self.sym(id).params.len(), self.sym(here).params.len());
+                if want != got {
+                    let message = format!("`{name}` has {got} parameter(s) here but {want} in module `{}`", inst.module);
+                    self.report(Code::SubstitutionArity, inst.module.span, message);
+                }
+                all.push((id, Substitution::Implicit(here)));
+            } else {
+                let message = format!("no substitution for `{name}` of module `{}`", inst.module);
+                self.report(Code::MissingSubstitution, inst.module.span, message);
+            }
+        }
+        let at = self.at(unit);
+        self.out.instances.insert(at, all);
+        Some(module)
+    }
+
+    /// The definitions and theorems a module offers to `INSTANCE`.
+    fn instantiable(&self, module: usize) -> Vec<SymbolId> {
+        let public = |id: &SymbolId| !self.sym(*id).local && class(self.sym(*id).kind) != Class::Declaration
+            && !matches!(self.sym(*id).kind, SymbolKind::Module | SymbolKind::Builtin);
+        self.modules[module].scope.order.iter().map(|(_, id)| *id).filter(public).collect()
+    }
+
+    fn copy_symbol(&mut self, id: SymbolId, name: String, unit: Span, outer: &[usize], local: bool) -> SymbolId {
+        let mut s = self.sym(id).clone();
+        s.name = name;
+        s.params.splice(0..0, outer.iter().copied());
+        s.local = local;
+        s.declared = Some(self.at(unit));
+        s.instance_of = Some(id);
+        self.out.symbols.push(s);
+        SymbolId(self.out.symbols.len() - 1)
+    }
+
+    fn named_instance(&mut self, unit: Span, local: bool, name: &Name, params: &[OpDecl], inst: &Instance) {
+        self.scopes.push(Scope::default());
+        let params = self.declare_params(params);
+        let module = self.substitutions(unit, inst);
+        self.scopes.pop();
+        for id in module.map(|m| self.instantiable(m)).unwrap_or_default() {
+            let qualified = format!("{name}!{}", self.sym(id).name);
+            let copy = self.copy_symbol(id, qualified, unit, &params, local);
+            self.out.symbols[copy.0].module = self.module;
+            self.add(copy, unit);
+        }
+        let id = self.declare(name, SymbolKind::Instance, params);
+        self.out.symbols[id.0].local = local;
+    }
+
+    fn unnamed_instance(&mut self, unit: Span, local: bool, inst: &Instance, top_level: bool) {
+        let Some(module) = self.substitutions(unit, inst) else { return };
+        for id in self.instantiable(module) {
+            if self.sym(id).kind == SymbolKind::Instance {
+                continue; // its operators are imported, the instance name is not
+            }
+            // Definitions that do not depend on the module's parameters are shared, not copied.
+            let shared = self.modules[module].parameter_free || self.modules[self.sym(id).module].parameter_free;
+            if shared && !(local && top_level) {
+                self.add(id, unit);
+            } else {
+                let copy = self.copy_symbol(id, self.sym(id).name.clone(), unit, &[], local);
+                if !shared {
+                    self.out.symbols[copy.0].module = self.module;
+                }
+                self.add(copy, unit);
+            }
+        }
+    }
+
+    // ---------- names ----------
+    /// The name under which a symbol written `part` is stored.
+    fn key(&self, part: &str) -> String {
+        match self.proof_levels.last() {
+            Some(level) if is_step_name(part) => part.replacen("<*>", &format!("<{level}>"), 1),
+            _ => ops::canonical(part).to_string(),
+        }
+    }
+
+    fn undefined(&mut self, name: &str, span: Span) {
+        let hint = match name {
+            "+" | "*" | "^" | "<" | ">" | "\\leq" | "\\geq" | ".." | "%" | "\\div" | "-" | "Nat" => " (EXTENDS Naturals?)",
+            "-." | "Int" => " (EXTENDS Integers?)",
+            "/" | "Real" => " (EXTENDS Reals?)",
+            "\\o" | "Seq" | "Len" | "Append" | "Head" | "Tail" | "SubSeq" => " (EXTENDS Sequences?)",
+            "Cardinality" | "IsFiniteSet" => " (EXTENDS FiniteSets?)",
+            ":>" | "@@" | "Print" | "PrintT" | "Assert" => " (EXTENDS TLC?)",
+            _ => "",
+        };
+        self.report(Code::UndefinedSymbol, span, format!("`{name}` is not defined{hint}"));
+    }
+
+    fn operator(&mut self, op: &str, span: Span) {
+        let name = ops::canonical(op);
+        match self.lookup(name) {
+            Some(id) => self.refer(span, id),
+            None => self.undefined(name, span),
+        }
+    }
+
+    /// Resolves `A(x)!B!C(y)`: the longest chain of instance names, then an operator. Anything
+    /// after a complete operator name selects a subexpression or label and is not checked.
+    fn reference(&mut self, segs: &[(&str, Args<'_>)], span: Span, usage: Use) {
+        let mut name = String::new();
+        let mut instance_params = 0;
+        let mut args: Vec<&Expr> = Vec::new();
+        for (i, (part, part_args)) in segs.iter().enumerate() {
+            let last = i + 1 == segs.len();
+            args.extend(part_args.iter().copied().flatten());
+            if i > 0 && is_selector(part) {
+                continue;
+            }
+            if !name.is_empty() {
+                name.push('!');
+            }
+            name.push_str(&self.key(part));
+            let Some(id) = self.lookup(&name) else { continue };
+            let (kind, params) = (self.sym(id).kind, self.sym(id).params.clone());
+            if !last && !matches!(kind, SymbolKind::Operator | SymbolKind::Instance | SymbolKind::Theorem | SymbolKind::Assumption) {
+                self.report(Code::NoSubexpressions, span, format!("`{name}` has no subexpressions to select"));
+                return;
+            }
+            if let Use::Operator(want) = usage {
+                if last && params.len() != want {
+                    let message = format!("`{name}` has {} parameter(s), but an operator with {want} is required", params.len());
+                    self.report(Code::OperatorArgumentArity, span, message);
+                } else if params.iter().any(|n| *n > 0) {
+                    let message = format!("`{name}` takes operators as arguments, so it cannot be an argument itself");
+                    self.report(Code::OperatorArgumentArity, span, message);
+                }
+            } else {
+                let params = params.get(instance_params..).unwrap_or(&[]);
+                if args.len() == params.len() {
+                    for (a, n) in args.iter().zip(params) {
+                        self.arg(a, *n, &name);
+                    }
+                } else {
+                    let message = format!("`{name}` takes {} argument(s), but {} given", params.len(), args.len());
+                    self.report(Code::WrongArgumentCount, span, message);
+                    args.iter().for_each(|a| self.lenient_arg(a));
+                }
+            }
+            args.clear();
+            if kind == SymbolKind::Instance {
+                instance_params = params.len();
+                if last && usage != Use::Fact {
+                    self.report(Code::IncompleteName, span, format!("`{name}` is an INSTANCE; expected `{name}!Operator`"));
+                }
+                if !last {
+                    continue;
+                }
+            }
+            if let Some(&code) = self.not_expressions.get(&self.source(id)).filter(|_| last) {
+                if usage == Use::Expr {
+                    self.report(code, span, format!("`{name}` does not name an expression"));
+                } else if code == Code::StepAsFact {
+                    self.report(code, span, format!("step `{name}` does not state a fact"));
+                }
+            }
+            self.refer(span, id);
+            segs[i + 1..].iter().flat_map(|(_, a)| a.iter().copied().flatten()).for_each(|a| self.lenient_arg(a));
+            return;
+        }
+        args.into_iter().for_each(|a| self.lenient_arg(a));
+        self.undefined(&name, span);
+    }
+
+    /// An argument where nothing is known about the parameter.
+    fn lenient_arg(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Lambda { params, body } => self.lambda(params, body),
+            ExprKind::Ident(s) => {
+                if let Some(id) = self.lookup(ops::canonical(s)) {
+                    self.refer(e.span, id);
+                } else if !is_operator_symbol(s) {
+                    self.undefined(s, e.span);
+                }
+            }
+            _ => self.expr(e),
+        }
+    }
+
+    fn arg(&mut self, e: &Expr, arity: usize, of: &str) {
+        if arity == 0 {
+            self.expr(e);
+        } else {
+            let of = Name { text: of.to_string(), span: e.span };
+            self.operator_value(e, arity, Code::OperatorRequired, Code::LambdaArity, &of);
+        }
+    }
+
+    /// A value that must be an operator with `arity` parameters: a name, a symbol or a `LAMBDA`.
+    fn operator_value(&mut self, e: &Expr, arity: usize, not_operator: Code, wrong_lambda: Code, of: &Name) {
+        match &e.kind {
+            ExprKind::Lambda { params, body } => {
+                if params.len() != arity {
+                    let message = format!("`{of}` needs an operator with {arity} parameter(s), but this LAMBDA has {}", params.len());
+                    self.report(wrong_lambda, e.span, message);
+                }
+                self.lambda(params, body);
+            }
+            ExprKind::Ident(s) => {
+                let before = self.out.diagnostics.len();
+                self.reference(&[(s, None)], e.span, Use::Operator(arity));
+                self.recode(before, not_operator);
+            }
+            ExprKind::Qualified(segs) if segs.iter().all(|s| s.args.is_none()) => {
+                let before = self.out.diagnostics.len();
+                self.reference(&segments(segs), e.span, Use::Operator(arity));
+                self.recode(before, not_operator);
+            }
+            _ => {
+                let message = format!("`{of}` needs an operator with {arity} parameter(s) here, not an expression");
+                self.report(not_operator, e.span, message);
+                self.expr(e);
+            }
+        }
+    }
+
+    /// Arity problems in a substitution have their own code.
+    fn recode(&mut self, from: usize, context: Code) {
+        if context == Code::SubstitutionArity {
+            for d in &mut self.out.diagnostics[from..] {
+                if d.code == Code::OperatorArgumentArity {
+                    d.code = context;
+                }
+            }
+        }
+    }
+
+    fn lambda(&mut self, params: &[Name], body: &Expr) {
+        self.scoped(|r| {
+            params.iter().for_each(|p| {
+                r.declare(p, SymbolKind::Param, vec![]);
+            });
+            r.expr(body);
+        });
+    }
+
+    // ---------- expressions ----------
+    fn bound_name(&mut self, b: &BoundName) {
+        let names = match b {
+            BoundName::Id(n) => std::slice::from_ref(n),
+            BoundName::Tuple(v) => v,
+        };
+        names.iter().for_each(|n| {
+            self.declare(n, SymbolKind::Param, vec![]);
+        });
+    }
+
+    /// Declares bound variables in the innermost scope. No domain can mention any of them.
+    fn bounds(&mut self, bounds: &[QBound]) {
+        bounds.iter().flat_map(|b| &b.domain).for_each(|d| self.expr(d));
+        bounds.iter().flat_map(|b| &b.names).for_each(|n| self.bound_name(n));
+    }
+
+    fn exprs(&mut self, es: &[Expr]) {
+        es.iter().for_each(|e| self.expr(e));
+    }
+
+    fn fields(&mut self, fields: &[(String, Expr)], span: Span) {
+        for (i, (name, value)) in fields.iter().enumerate() {
+            if fields[..i].iter().any(|(n, _)| n == name) {
+                self.report(Code::DuplicateField, span, format!("field `{name}` appears more than once"));
+            }
+            self.expr(value);
+        }
+    }
+
+    fn expr(&mut self, e: &Expr) {
+        use ExprKind::*;
+        match &e.kind {
+            Number(_) | Str(_) => {}
+            At => {
+                if self.except_depth == 0 {
+                    self.report(Code::AtOutsideExcept, e.span, "`@` has no meaning here".into());
+                }
+            }
+            Ident(s) if is_operator_symbol(s) => {
+                self.report(Code::OperatorAsExpression, e.span, format!("operator `{s}` used as an expression"));
+            }
+            Ident(s) => self.reference(&[(s, None)], e.span, Use::Expr),
+            Apply { name, args } => self.reference(&[(name, Some(args))], e.span, Use::Expr),
+            Qualified(segs) => self.reference(&segments(segs), e.span, Use::Expr),
+            Prefix { op, arg } => {
+                self.operator(if op == "-" { "-." } else { op }, e.span);
+                self.expr(arg);
+            }
+            Postfix { op, arg } => {
+                self.operator(op, e.span);
+                self.expr(arg);
+            }
+            Infix { op, lhs, rhs } => {
+                self.operator(op, e.span);
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            Paren(x) | Bracket(x) => self.expr(x),
+            FnApply { f, args } => {
+                self.expr(f);
+                if let Some(s) = self.symbol_of(f) {
+                    match s.fn_args {
+                        Some(n) if args.len() > 1 && args.len() != n => {
+                            let message = format!("function `{}` takes {n} argument(s), but {} given", s.name, args.len());
+                            self.report(Code::FunctionArgumentCount, e.span, message);
+                        }
+                        _ => {}
+                    }
+                }
+                self.exprs(args);
+            }
+            Field { base, .. } => self.expr(base),
+            Tuple(v) | SetEnum(v) | Junction { items: v, .. } => self.exprs(v),
+            SetFilter { name, domain, pred } => {
+                self.expr(domain);
+                self.scoped(|r| {
+                    r.bound_name(name);
+                    r.expr(pred);
+                });
+            }
+            SetMap { expr: body, bounds } | FnCons { bounds, body } | Quant { bounds, body, .. } => self.scoped(|r| {
+                r.bounds(bounds);
+                r.expr(body);
+            }),
+            FnSet { dom, range } => {
+                self.expr(dom);
+                self.expr(range);
+            }
+            Record(v) | RecordSet(v) => self.fields(v, e.span),
+            Except { base, updates } => {
+                self.expr(base);
+                for (path, value) in updates {
+                    for p in path {
+                        if let PathElem::Index(args) = p {
+                            self.exprs(args);
+                        }
+                    }
+                    self.except_depth += 1;
+                    self.expr(value);
+                    self.except_depth -= 1;
+                }
+            }
+            BoxAction { action, sub } | FairCond { action, sub, .. } => {
+                self.expr(action);
+                self.expr(sub);
+            }
+            AngleAction { actions, sub } => {
+                self.exprs(actions);
+                self.expr(sub);
+            }
+            Choose { name, domain, body } => {
+                domain.iter().for_each(|d| self.expr(d));
+                self.scoped(|r| {
+                    r.bound_name(name);
+                    r.expr(body);
+                });
+            }
+            If { cond, then_branch, else_branch } => {
+                self.expr(cond);
+                self.expr(then_branch);
+                self.expr(else_branch);
+            }
+            Case { arms } => {
+                for a in arms {
+                    a.guard.iter().for_each(|g| self.expr(g));
+                    self.expr(&a.body);
+                }
+            }
+            Let { defs, body } => self.scoped(|r| {
+                r.let_depth += 1;
+                defs.iter().for_each(|d| r.definition(d, false));
+                r.finish_recursive();
+                r.let_depth -= 1;
+                r.expr(body);
+            }),
+            AssumeProve { .. } => {
+                self.assertion(e);
+            }
+            Label { label, body } => {
+                // `lab(x) :: e`: the arguments are bound variables in scope; the label is not a name.
+                if let Apply { args, .. } = &label.kind {
+                    args.iter().for_each(|a| self.lenient_arg(a));
+                }
+                self.expr(body);
+            }
+            Lambda { params, body } => {
+                self.report(Code::LambdaAsExpression, e.span, "LAMBDA used where an expression is required".into());
+                self.lambda(params, body);
+            }
+        }
+    }
+
+    fn symbol_of(&self, e: &Expr) -> Option<&Symbol> {
+        let at = self.at(e.span);
+        self.out.refs.get(&at).map(|id| self.sym(*id)).filter(|_| {
+            matches!(e.kind, ExprKind::Ident(_) | ExprKind::Apply { .. } | ExprKind::Qualified(_))
+        })
+    }
+
+    // ---------- proofs ----------
+    /// An expression or `ASSUME ... PROVE ...`. Returns the scope holding its `NEW` symbols,
+    /// which are visible in the proof.
+    fn assertion(&mut self, e: &Expr) -> Scope {
+        let ExprKind::AssumeProve { assumes, goal } = &e.kind else {
+            self.expr(e);
+            return Scope::default();
+        };
+        self.scopes.push(Scope::default());
+        for a in assumes {
+            match a {
+                Assume::Fact(x) => self.expr(x),
+                Assume::New { kind, decl, domain } => {
+                    domain.iter().for_each(|d| self.expr(d));
+                    let kind = match kind.as_deref() {
+                        Some("VARIABLE") => SymbolKind::NewVariable,
+                        Some("STATE") => SymbolKind::NewState,
+                        Some("ACTION") => SymbolKind::NewAction,
+                        Some("TEMPORAL") => SymbolKind::NewTemporal,
+                        _ => SymbolKind::NewConstant,
+                    };
+                    self.declare_op(decl, kind);
+                }
+            }
+        }
+        self.expr(goal);
+        self.scopes.pop().unwrap()
+    }
+
+    fn clause(&mut self, c: &ByClause, hide: bool) {
+        for f in &c.facts {
+            match &f.kind {
+                ExprKind::Ident(s) if !is_operator_symbol(s) => {
+                    self.reference(&[(s, None)], f.span, Use::Fact)
+                }
+                ExprKind::Apply { name, args } => self.reference(&[(name, Some(args))], f.span, Use::Fact),
+                ExprKind::Qualified(segs) => self.reference(&segments(segs), f.span, Use::Fact),
+                _ => self.expr(f),
+            }
+            let kind = self.symbol_of(f).map(|s| class(s.kind));
+            if hide && applies_operator(f) && kind != Some(Class::Theorem) {
+                let message = "HIDE accepts only the names of theorems, assumptions and steps as facts".to_string();
+                self.report(Code::IllegalHideFact, f.span, message);
+            }
+        }
+        for d in &c.defs {
+            let (prefix, last) = d.rsplit_once('!').filter(|(p, l)| !p.is_empty() && !l.is_empty()).unwrap_or(("", d));
+            let name = if prefix.is_empty() { self.key(d) } else { format!("{prefix}!{}", ops::canonical(last)) };
+            match self.lookup(&name).map(|id| (id, self.sym(id).kind)) {
+                Some((id, SymbolKind::Operator | SymbolKind::Instance | SymbolKind::Builtin | SymbolKind::Theorem | SymbolKind::Assumption)) => {
+                    self.refer(d.span, id)
+                }
+                Some((id, _)) if self.define_steps.contains(&id) => self.refer(d.span, id),
+                Some(_) => self.report(Code::UndefinedSymbol, d.span, format!("`{name}` is not a definition")),
+                None => self.undefined(&name, d.span),
+            }
+        }
+    }
+
+    fn proof(&mut self, p: &Proof) {
+        let steps = match p {
+            Proof::Obvious | Proof::Omitted => return,
+            Proof::By(c) => return self.clause(c, false),
+            Proof::Steps(steps) => steps,
+        };
+        let depth = self.scopes.len();
+        self.scopes.push(Scope::default());
+        let parent = self.proof_levels.last().copied().unwrap_or(-1);
+        let level = steps.first().and_then(|s| s.level.parse().ok()).unwrap_or(parent + 1);
+        self.proof_levels.push(level);
+        // `@` in a step stands for the right-hand side of the previous step's equation.
+        let mut chain = false;
+        for s in steps {
+            chain = self.step(s, level, chain);
+        }
+        self.proof_levels.pop();
+        self.scopes.truncate(depth);
+    }
+
+    /// Returns whether the next step may start with `@`.
+    fn step(&mut self, s: &Step, level: i64, chain: bool) -> bool {
+        let name = s.label.as_ref().map(|l| format!("<{level}>{l}"));
+        if name.is_some() && s.level.parse::<i64>().is_err() {
+            self.report(Code::NamedImplicitStep, s.span, "`<*>` and `<+>` steps cannot be named".into());
+        }
+        let mut assumed = Scope::default();
+        let mut picked = None;
+        let mut chains = false;
+        match &s.kind {
+            StepKind::Qed => {}
+            StepKind::Suffices(e) => assumed = self.assertion(e),
+            StepKind::Assert(e) => {
+                let starts_with_at = matches!(&e.kind, ExprKind::Infix { lhs, .. } if lhs.kind == ExprKind::At);
+                chains = matches!(e.kind, ExprKind::Infix { .. });
+                let given = (chain && starts_with_at) as usize;
+                self.except_depth += given;
+                assumed = self.assertion(e);
+                self.except_depth -= given;
+            }
+            StepKind::Case(e) | StepKind::Have(e) => self.expr(e),
+            StepKind::Pick { bounds, body } => {
+                self.scopes.push(Scope::default());
+                self.bounds(bounds);
+                self.expr(body);
+                picked = self.scopes.pop();
+            }
+            StepKind::Take(bounds) => self.bounds(bounds),
+            StepKind::Witness(es) => self.exprs(es),
+            StepKind::Use(c) => self.clause(c, false),
+            StepKind::Hide(c) => self.clause(c, true),
+            StepKind::Define(us) => us.iter().for_each(|u| self.definition(u, false)),
+        }
+        if let Some(n) = name {
+            let id = self.new_symbol(&n, SymbolKind::Step, vec![], Some(s.span));
+            if matches!(s.kind, StepKind::Define(_)) {
+                self.define_steps.insert(id);
+            }
+            match &s.kind {
+                StepKind::Assert(e) | StepKind::Suffices(e) if matches!(e.kind, ExprKind::AssumeProve { .. }) => {
+                    self.not_expressions.insert(id, Code::AssumeProveAsExpression);
+                }
+                StepKind::Assert(_) => {}
+                StepKind::Define(_) | StepKind::Use(_) | StepKind::Hide(_) => {
+                    self.not_expressions.insert(id, Code::StepAsFact);
+                }
+                _ => {
+                    self.not_expressions.insert(id, Code::StepAsExpression);
+                }
+            }
+            self.add(id, s.span);
+        }
+        let suffices = matches!(s.kind, StepKind::Suffices(_));
+        if let Some(p) = &s.proof {
+            // The assumptions of an ordinary step are available in its proof; those of SUFFICES
+            // are available after it.
+            let scope = if suffices { Scope::default() } else { assumed.clone() };
+            self.scopes.push(scope);
+            self.proof(p);
+            self.scopes.pop();
+        }
+        if suffices {
+            self.scopes.push(assumed);
+        }
+        if let Some(scope) = picked {
+            scope.order.into_iter().for_each(|(_, id)| self.add(id, s.span));
+        }
+        chains
+    }
+}
+
+fn segments(segs: &[Segment]) -> Vec<(&str, Args<'_>)> {
+    segs.iter().map(|s| (s.name.text.as_str(), s.args.as_deref())).collect()
+}
+
+/// `1`, `<<`, `>>`, `:`, `@` or an argument list on its own: selects part of an expression.
+fn is_selector(part: &str) -> bool {
+    matches!(part, "<<" | ">>" | ":" | "@") || part.chars().all(|c| c.is_ascii_digit())
+}
+
+/// `<1>2` and `<*>2`; the lexer never puts `<` at the start of another identifier.
+fn is_step_name(s: &str) -> bool {
+    s.starts_with('<') && s.ends_with(|c: char| c.is_alphanumeric() || c == '_')
+}
+
+/// Whether SANY represents the expression as an operator application, which is everything but
+/// literals and `LET`. Undefined names are reported anyway.
+fn applies_operator(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Number(_) | ExprKind::Str(_) | ExprKind::Let { .. } | ExprKind::Label { .. } => false,
+        ExprKind::Paren(x) => applies_operator(x),
+        _ => true,
+    }
+}
+
+fn is_module_parameter(k: SymbolKind) -> bool {
+    matches!(k, SymbolKind::Constant | SymbolKind::Variable)
+}
+
+/// The SANY node class of a symbol. Two imports with the same name are only an error if their
+/// classes differ.
+#[derive(PartialEq)]
+enum Class {
+    Definition,
+    Declaration,
+    Param,
+    Theorem,
+    Module,
+}
+
+fn class(k: SymbolKind) -> Class {
+    use SymbolKind::*;
+    match k {
+        Builtin | Operator | Instance => Class::Definition,
+        Constant | Variable | NewConstant | NewVariable | NewState | NewAction | NewTemporal => Class::Declaration,
+        Param => Class::Param,
+        Theorem | Assumption | Step => Class::Theorem,
+        Module => Class::Module,
+    }
+}
+
+fn same_kind(a: SymbolKind, b: SymbolKind) -> bool {
+    a == b || class(a) == Class::Theorem && class(b) == Class::Theorem
+}

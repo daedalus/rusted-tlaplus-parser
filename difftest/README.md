@@ -37,3 +37,20 @@ Both can be tested: the parser has `--sany-2024` for the old behaviour.
   `javac -cp tla2tools.jar -d pv PV.java && java -cp pv:tla2tools.jar PV < files.txt`
 - Parser binary and flags: `TLA_BIN=target/debug/rusted-tlaplus-parser TLA_FLAGS=--sany-2024`.
 - `corpus_cmp.py ROOT...` compares both on a directory tree of real specs (e.g. `tlaplus/Examples`), stubbing unresolved modules.
+
+## Round 5 (module loading and name resolution)
+- `SemV.java` is `PV.java` for the semantic pass: it prints `ok`, `syntax` or SANY's error codes, without
+  level checking. `src/bin/names.rs` prints the same for this crate.
+- `gen_names.py DIR N SEED` writes random modules that stress scoping: parameters, `LET`, `RECURSIVE`,
+  `INSTANCE`, nested modules, operator arguments and proofs.
+- `names_cmp.py NAMES_BIN CLASSPATH DIR [LIBDIR...]` compares verdicts and codes (14,000 modules in ~30 s):
+
+```
+javac -cp tla2tools.jar -d pv SemV.java
+python3 gen_names.py /tmp/names 14000 1
+python3 names_cmp.py ../target/release/names pv:tla2tools.jar /tmp/names
+```
+
+The specs under `tlatools/org.lamport.tlatools/test/tla2sany/semantic/error_corpus` in `tlaplus/tlaplus`
+have examples for each error code. For loading and names (42xx, 4350-4357) this crate reports the
+expected code on all of them, except two that it cannot parse yet (`E4244_*`: `F <- []`).
