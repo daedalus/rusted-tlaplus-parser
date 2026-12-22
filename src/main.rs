@@ -1,5 +1,5 @@
 use std::io::Read;
-use rusted_tlaplus_parser::{parse_module_with, Dialect, Unit};
+use rusted_tlaplus_parser::{parse_module_with, Dialect, UnitKind};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -26,7 +26,7 @@ fn main() {
             } else if flag("--fmt") {
                 println!("{m}");
             } else {
-                let defs = m.units.iter().filter(|u| matches!(u, Unit::OpDef { .. } | Unit::FnDef { .. })).count();
+                let defs = m.units.iter().filter(|u| matches!(u.kind, UnitKind::OpDef { .. } | UnitKind::FnDef { .. })).count();
                 println!("OK: module {} ({} units, {} definitions)", m.name, m.units.len(), defs);
             }
         }

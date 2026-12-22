@@ -1,4 +1,5 @@
-//! Lexer for TLA+ (ASCII syntax). Positions: line is 1-based, col is 0-based.
+//! Lexer for TLA+ (ASCII syntax).
+use crate::ast::{Pos, Span};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tok {
@@ -18,8 +19,7 @@ pub enum Tok {
 #[derive(Debug, Clone)]
 pub struct Token {
     pub tok: Tok,
-    pub line: usize,
-    pub col: usize,
+    pub span: Span,
 }
 
 const KEYWORDS: &[&str] = &[
@@ -62,14 +62,16 @@ pub fn tokenize(src: &str, module_mode: bool) -> Vec<Token> {
 /// `unicode`: accept the Unicode operator synonyms (SANY after 2.19).
 pub fn tokenize_with(src: &str, module_mode: bool, unicode: bool) -> Vec<Token> {
     let (i, line) = if module_mode { find_module_start(src) } else { (0, 1) };
-    Lexer { chars: src.chars().collect(), i, line, col: 0, unicode }.run()
+    let chars: Vec<char> = src.chars().collect();
+    let offset = chars[..i].iter().map(|c| c.len_utf8()).sum();
+    Lexer { chars, i, pos: Pos { offset, line, col: 1 }, unicode }.run()
 }
 
 struct Lexer {
     chars: Vec<char>,
     i: usize,
-    line: usize,
-    col: usize,
+    /// Position of `chars[i]`.
+    pos: Pos,
     unicode: bool,
 }
 
@@ -83,11 +85,12 @@ impl Lexer {
     fn bump(&mut self) {
         if let Some(&c) = self.chars.get(self.i) {
             if c == '\n' {
-                self.line += 1;
-                self.col = 0;
+                self.pos.line += 1;
+                self.pos.col = 1;
             } else {
-                self.col += 1;
+                self.pos.col += 1;
             }
+            self.pos.offset += c.len_utf8();
             self.i += 1;
         }
     }
@@ -100,7 +103,7 @@ impl Lexer {
         s.chars().enumerate().all(|(k, c)| self.peek_at(k) == Some(c))
     }
 
-    fn skip_trivia(&mut self) -> Result<(), (String, usize, usize)> {
+    fn skip_trivia(&mut self) -> Result<(), (String, Span)> {
         loop {
             match self.peek() {
                 Some(c) if c.is_whitespace() => self.bump(),
@@ -113,12 +116,13 @@ impl Lexer {
                     }
                 }
                 Some('(') if self.peek_at(1) == Some('*') => {
-                    let (sl, sc) = (self.line, self.col);
+                    let start = self.pos;
                     self.bump_n(2);
+                    let open = Span { start, end: self.pos };
                     let mut depth = 1;
                     while depth > 0 {
                         match (self.peek(), self.peek_at(1)) {
-                            (None, _) => return Err(("unterminated comment".into(), sl, sc)),
+                            (None, _) => return Err(("unterminated comment".into(), open)),
                             (Some('('), Some('*')) => {
                                 self.bump_n(2);
                                 depth += 1;
@@ -139,22 +143,34 @@ impl Lexer {
     fn run(mut self) -> Vec<Token> {
         let mut out = Vec::new();
         loop {
-            if let Err((msg, line, col)) = self.skip_trivia() {
-                out.push(Token { tok: Tok::Error(msg), line, col });
+            if let Err((msg, span)) = self.skip_trivia() {
+                out.push(Token { tok: Tok::Error(msg), span });
                 break;
             }
             if self.peek().is_none() {
                 break;
             }
-            self.next_token(&mut out);
+            let start = self.pos;
+            let tok = self.next_token();
+            let end = self.pos;
+            // `WF_vars` / `SF_vars` are two tokens: the fairness operator and its subscript.
+            match tok {
+                Tok::Ident(w) if w.starts_with("WF_") || w.starts_with("SF_") => {
+                    let mid = Pos { offset: start.offset + 3, line: start.line, col: start.col + 3 };
+                    let kw = if w.starts_with("WF_") { "WF_" } else { "SF_" };
+                    out.push(Token { tok: Tok::Kw(kw), span: Span { start, end: mid } });
+                    if w.len() > 3 {
+                        out.push(Token { tok: Tok::Ident(w[3..].to_string()), span: Span { start: mid, end } });
+                    }
+                }
+                tok => out.push(Token { tok, span: Span { start, end } }),
+            }
         }
-        out.push(Token { tok: Tok::Eof, line: self.line, col: self.col });
+        out.push(Token { tok: Tok::Eof, span: Span { start: self.pos, end: self.pos } });
         out
     }
 
-    fn next_token(&mut self, out: &mut Vec<Token>) {
-        let (line, col) = (self.line, self.col);
-        let mut push = |tok: Tok| out.push(Token { tok, line, col });
+    fn next_token(&mut self) -> Tok {
         let c = self.peek().unwrap();
 
         if c.is_ascii_alphanumeric() || c == '_' {
@@ -163,7 +179,7 @@ impl Lexer {
                 self.bump();
             }
             let word: String = self.chars[start..self.i].iter().collect();
-            if word.chars().all(|ch| ch.is_ascii_digit()) {
+            return if word.chars().all(|ch| ch.is_ascii_digit()) {
                 let mut text = word;
                 if self.peek() == Some('.') && matches!(self.peek_at(1), Some(d) if d.is_ascii_digit()) {
                     text.push('.');
@@ -173,26 +189,18 @@ impl Lexer {
                         self.bump();
                     }
                 }
-                push(Tok::Number(text));
+                Tok::Number(text)
             } else if !word.chars().any(|ch| ch.is_ascii_alphabetic()) {
                 if word == "_" {
-                    push(Tok::Sym("_".into()));
+                    Tok::Sym("_".into())
                 } else {
-                    push(Tok::Error(format!("invalid identifier `{word}`")));
-                }
-            } else if word.starts_with("WF_") || word.starts_with("SF_") {
-                let kw = if word.starts_with("WF_") { "WF_" } else { "SF_" };
-                push(Tok::Kw(kw));
-                let rest = &word[3..];
-                if !rest.is_empty() {
-                    out.push(Token { tok: Tok::Ident(rest.to_string()), line, col: col + 3 });
+                    Tok::Error(format!("invalid identifier `{word}`"))
                 }
             } else if let Some(k) = KEYWORDS.iter().find(|k| **k == word) {
-                push(Tok::Kw(k));
+                Tok::Kw(k)
             } else {
-                push(Tok::Ident(word));
-            }
-            return;
+                Tok::Ident(word)
+            };
         }
 
         if c == '"' {
@@ -201,8 +209,7 @@ impl Lexer {
             loop {
                 match self.peek() {
                     None | Some('\n') => {
-                        push(Tok::Error("unterminated string".into()));
-                        return;
+                        return Tok::Error("unterminated string".into());
                     }
                     Some('"') => {
                         self.bump();
@@ -218,8 +225,7 @@ impl Lexer {
                             Some('f') => '\x0c',
                             Some('r') => '\r',
                             _ => {
-                                push(Tok::Error("invalid escape in string".into()));
-                                return;
+                                return Tok::Error("invalid escape in string".into());
                             }
                         };
                         s.push(esc);
@@ -231,23 +237,20 @@ impl Lexer {
                     }
                 }
             }
-            push(Tok::Str(s));
-            return;
+            return Tok::Str(s);
         }
 
         if c == '-' && self.starts_with("----") {
             while self.peek() == Some('-') {
                 self.bump();
             }
-            push(Tok::Sep);
-            return;
+            return Tok::Sep;
         }
         if c == '=' && self.starts_with("====") {
             while self.peek() == Some('=') {
                 self.bump();
             }
-            push(Tok::End);
-            return;
+            return Tok::End;
         }
 
         if c == '\\' {
@@ -274,11 +277,10 @@ impl Lexer {
                         text.push(d);
                         self.bump();
                     }
-                    push(Tok::Number(text));
-                    return;
+                    return Tok::Number(text);
                 }
             }
-            match self.peek_at(1) {
+            return match self.peek_at(1) {
                 Some(l) if l.is_ascii_alphabetic() => {
                     let mut text = String::from("\\");
                     self.bump();
@@ -286,32 +288,29 @@ impl Lexer {
                         text.push(ch);
                         self.bump();
                     }
-                    push(Tok::Sym(text));
+                    Tok::Sym(text)
                 }
                 Some('/') => {
                     self.bump_n(2);
-                    push(Tok::Sym("\\/".into()));
+                    Tok::Sym("\\/".into())
                 }
                 _ => {
                     self.bump();
-                    push(Tok::Sym("\\".into()));
+                    Tok::Sym("\\".into())
                 }
-            }
-            return;
+            };
         }
 
         for s in SYMS {
             if self.starts_with(s) {
                 self.bump_n(s.chars().count());
-                push(Tok::Sym((*s).to_string()));
-                return;
+                return Tok::Sym((*s).to_string());
             }
         }
         self.bump();
         if let Some(ascii) = self.unicode.then(|| crate::unicode::lookup(c)).flatten() {
-            push(Tok::Sym(ascii.to_string()));
-            return;
+            return Tok::Sym(ascii.to_string());
         }
-        push(Tok::Error(format!("unexpected character `{c}`")));
+        Tok::Error(format!("unexpected character `{c}`"))
     }
 }

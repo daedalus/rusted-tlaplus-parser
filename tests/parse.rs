@@ -48,20 +48,20 @@ fn full_module() {
 #[test]
 fn precedence_ranges() {
     // `+` (10) is lower than `-` (11): a + (b - c)
-    match e("a + b - c") {
-        Expr::Infix { op, rhs, .. } => {
+    match e("a + b - c").kind {
+        ExprKind::Infix { op, rhs, .. } => {
             assert_eq!(op, "+");
-            assert!(matches!(*rhs, Expr::Infix { ref op, .. } if op == "-"));
+            assert!(matches!(rhs.kind, ExprKind::Infix { ref op, .. } if op == "-"));
         }
         other => panic!("{other:?}"),
     }
     // left associativity of /\ and *
-    assert!(matches!(e("a /\\ b /\\ c"), Expr::Infix { lhs, .. } if matches!(*lhs, Expr::Infix { .. })));
-    assert!(matches!(e("a * b * c"), Expr::Infix { lhs, .. } if matches!(*lhs, Expr::Infix { .. })));
+    assert!(matches!(e("a /\\ b /\\ c").kind, ExprKind::Infix { lhs, .. } if matches!(lhs.kind, ExprKind::Infix { .. })));
+    assert!(matches!(e("a * b * c").kind, ExprKind::Infix { lhs, .. } if matches!(lhs.kind, ExprKind::Infix { .. })));
     // `=` (5) binds tighter than `/\` (3) and `~` (4)
     assert_eq!(show("~a = b /\\ c"), "~a = b /\\ c");
-    assert!(matches!(e("~a = b"), Expr::Prefix { .. }));
-    assert!(matches!(e("a => b /\\ c"), Expr::Infix { op, .. } if op == "=>"));
+    assert!(matches!(e("~a = b").kind, ExprKind::Prefix { .. }));
+    assert!(matches!(e("a => b /\\ c").kind, ExprKind::Infix { op, .. } if op == "=>"));
 }
 
 #[test]
@@ -77,18 +77,18 @@ fn precedence_conflicts() {
 #[test]
 fn junction_lists() {
     let src = "\\/ /\\ x = 1\n   /\\ y' = 2\n\\/ /\\ x = 3\n   /\\ y' = 4\n\\/ z";
-    match e(src) {
-        Expr::Junction { kind: Junction::Or, items } => {
+    match e(src).kind {
+        ExprKind::Junction { kind: Junction::Or, items } => {
             assert_eq!(items.len(), 3);
-            assert!(matches!(&items[0], Expr::Junction { kind: Junction::And, items } if items.len() == 2));
-            assert!(matches!(&items[2], Expr::Ident(_)));
+            assert!(matches!(&items[0].kind, ExprKind::Junction { kind: Junction::And, items } if items.len() == 2));
+            assert!(matches!(&items[2].kind, ExprKind::Ident(_)));
         }
         other => panic!("{other:?}"),
     }
     // same-line bullets are plain infix operators
-    assert!(matches!(e("a /\\ b"), Expr::Infix { .. }));
+    assert!(matches!(e("a /\\ b").kind, ExprKind::Infix { .. }));
     // a bullet list nested in an item with extra-indented infix continuation
-    assert!(matches!(e("/\\ a\n   /\\ b\n/\\ c"), Expr::Junction { ref items, .. } if items.len() == 2));
+    assert!(matches!(e("/\\ a\n   /\\ b\n/\\ c").kind, ExprKind::Junction { ref items, .. } if items.len() == 2));
 }
 
 #[test]
@@ -103,32 +103,32 @@ fn quantifiers_and_sets() {
     assert_eq!(show("\\E x, y \\in S : P(x, y)"), "\\E x, y \\in S : P(x, y)");
     assert_eq!(show("\\E x : x > 1"), "\\E x : x > 1");
     assert_eq!(show("\\E <<a, b>> \\in S : a = b"), "\\E <<a, b>> \\in S : a = b");
-    assert!(matches!(e("{x \\in S : x > 1}"), Expr::SetFilter { .. }));
-    assert!(matches!(e("{x * 2 : x \\in S}"), Expr::SetMap { .. }));
-    assert!(matches!(e("{x \\in S, y}"), Expr::SetEnum(ref v) if v.len() == 2));
-    assert!(matches!(e("{}"), Expr::SetEnum(ref v) if v.is_empty()));
-    assert!(matches!(e("CHOOSE x \\in S : TRUE"), Expr::Choose { .. }));
+    assert!(matches!(e("{x \\in S : x > 1}").kind, ExprKind::SetFilter { .. }));
+    assert!(matches!(e("{x * 2 : x \\in S}").kind, ExprKind::SetMap { .. }));
+    assert!(matches!(e("{x \\in S, y}").kind, ExprKind::SetEnum(ref v) if v.len() == 2));
+    assert!(matches!(e("{}").kind, ExprKind::SetEnum(ref v) if v.is_empty()));
+    assert!(matches!(e("CHOOSE x \\in S : TRUE").kind, ExprKind::Choose { .. }));
 }
 
 #[test]
 fn brackets() {
-    assert!(matches!(e("[a |-> 1, b |-> 2]"), Expr::Record(ref v) if v.len() == 2));
-    assert!(matches!(e("[a : S, b : T]"), Expr::RecordSet(_)));
-    assert!(matches!(e("[x \\in S |-> x + 1]"), Expr::FnCons { .. }));
-    assert!(matches!(e("[S -> T]"), Expr::FnSet { .. }));
-    assert!(matches!(e("[Next]_vars"), Expr::BoxAction { .. }));
-    assert!(matches!(e("<<Next>>_<<x, y>>"), Expr::AngleAction { .. }));
+    assert!(matches!(e("[a |-> 1, b |-> 2]").kind, ExprKind::Record(ref v) if v.len() == 2));
+    assert!(matches!(e("[a : S, b : T]").kind, ExprKind::RecordSet(_)));
+    assert!(matches!(e("[x \\in S |-> x + 1]").kind, ExprKind::FnCons { .. }));
+    assert!(matches!(e("[S -> T]").kind, ExprKind::FnSet { .. }));
+    assert!(matches!(e("[Next]_vars").kind, ExprKind::BoxAction { .. }));
+    assert!(matches!(e("<<Next>>_<<x, y>>").kind, ExprKind::AngleAction { .. }));
     assert_eq!(show("[f EXCEPT ![1] = 2, !.a[3, 4] = @ + 1]"), "[f EXCEPT ![1] = 2, !.a[3, 4] = @ + 1]");
     assert_eq!(show("f[x][y].z"), "f[x][y].z");
     assert_eq!(show("<<1, 2>>"), "<<1, 2>>");
     assert_eq!(show("<<>>"), "<<>>");
-    assert!(matches!(e("[x \\in S]_v"), Expr::BoxAction { .. }));
+    assert!(matches!(e("[x \\in S]_v").kind, ExprKind::BoxAction { .. }));
 }
 
 #[test]
 fn control_and_temporal() {
-    assert!(matches!(e("CASE x = 1 -> 2 [] x = 2 -> 3 [] OTHER -> 4"), Expr::Case { ref arms } if arms.len() == 3));
-    assert!(matches!(e("LET a == 1 b(x) == x IN a + b(2)"), Expr::Let { ref defs, .. } if defs.len() == 2));
+    assert!(matches!(e("CASE x = 1 -> 2 [] x = 2 -> 3 [] OTHER -> 4").kind, ExprKind::Case { ref arms } if arms.len() == 3));
+    assert!(matches!(e("LET a == 1 b(x) == x IN a + b(2)").kind, ExprKind::Let { ref defs, .. } if defs.len() == 2));
     assert_eq!(show("WF_vars(Next) /\\ SF_<<a, b>>(A)"), "WF_vars(Next) /\\ SF_<<a, b>>(A)");
     assert_eq!(show("[](P => <>Q)"), "[](P => <>Q)");
     assert_eq!(show("A!B(1)!C"), "A!B(1)!C");
@@ -154,7 +154,7 @@ fn error_positions() {
 #[test]
 fn submodules() {
     let m = parse_module("---- MODULE A ----\n---- MODULE B ----\nX == 1\n====\nY == 2\n====").unwrap();
-    assert!(matches!(&m.units[0], Unit::Module(b) if b.name == "B"));
+    assert!(matches!(&m.units[0].kind, UnitKind::Module(b) if b.name == "B"));
     assert_eq!(m.units.len(), 2);
 }
 

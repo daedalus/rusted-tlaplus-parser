@@ -1,6 +1,6 @@
 //! Prints the tree shape of the body of `Def` as nested parentheses (leaves are `a`),
 //! for comparison with SANY's XML export. Prints UNSUPPORTED for constructs not compared.
-use rusted_tlaplus_parser::{parse_module_with, Dialect, Expr, Unit};
+use rusted_tlaplus_parser::{parse_module_with, Dialect, Expr, ExprKind, UnitKind};
 
 fn shape(e: &Expr) -> Option<String> {
     let node = |kids: Vec<Option<String>>| -> Option<String> {
@@ -8,16 +8,16 @@ fn shape(e: &Expr) -> Option<String> {
         let kids = kids?;
         Some(if kids.is_empty() { "a".into() } else { format!("({})", kids.join(" ")) })
     };
-    match e {
-        Expr::Ident(_) | Expr::Number(_) | Expr::Str(_) => Some("a".into()),
-        Expr::Paren(i) => shape(i),
-        Expr::Infix { lhs, rhs, .. } => node(vec![shape(lhs), shape(rhs)]),
-        Expr::Prefix { arg, .. } | Expr::Postfix { arg, .. } => node(vec![shape(arg)]),
-        Expr::Apply { args, .. } => node(args.iter().map(shape).collect()),
-        Expr::FnApply { f, args } => node(std::iter::once(shape(f)).chain(args.iter().map(shape)).collect()),
-        Expr::Tuple(v) | Expr::SetEnum(v) => node(v.iter().map(shape).collect()),
-        Expr::Junction { items, .. } => node(items.iter().map(shape).collect()),
-        Expr::If { cond, then_branch, else_branch } => node(vec![shape(cond), shape(then_branch), shape(else_branch)]),
+    match &e.kind {
+        ExprKind::Ident(_) | ExprKind::Number(_) | ExprKind::Str(_) => Some("a".into()),
+        ExprKind::Paren(i) => shape(i),
+        ExprKind::Infix { lhs, rhs, .. } => node(vec![shape(lhs), shape(rhs)]),
+        ExprKind::Prefix { arg, .. } | ExprKind::Postfix { arg, .. } => node(vec![shape(arg)]),
+        ExprKind::Apply { args, .. } => node(args.iter().map(shape).collect()),
+        ExprKind::FnApply { f, args } => node(std::iter::once(shape(f)).chain(args.iter().map(shape)).collect()),
+        ExprKind::Tuple(v) | ExprKind::SetEnum(v) => node(v.iter().map(shape).collect()),
+        ExprKind::Junction { items, .. } => node(items.iter().map(shape).collect()),
+        ExprKind::If { cond, then_branch, else_branch } => node(vec![shape(cond), shape(then_branch), shape(else_branch)]),
         _ => None,
     }
 }
@@ -31,7 +31,7 @@ fn main() {
         Err(_) => return println!("REJECT"),
     };
     for u in m.units.iter().rev() {
-        if let Unit::OpDef { def, .. } = u {
+        if let UnitKind::OpDef { def, .. } = &u.kind {
             if def.name == "Def" {
                 return println!("{}", shape(&def.body).unwrap_or_else(|| "UNSUPPORTED".into()));
             }

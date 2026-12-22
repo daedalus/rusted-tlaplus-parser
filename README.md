@@ -29,6 +29,7 @@ pretty-prints back to the same TLA+ text.
   proofs (steps, `QED`, `SUFFICES`, `PICK`, `TAKE`, `WITNESS`, …).
 - Labels (`Name :: expr`), `Op!2!3!(q)` sub-expression selectors, operator symbols as
   values/arguments (`F(R, +)`), `LAMBDA`, and Unicode operator synonyms (`∧`, `≤`, `⊕`, …).
+- Source positions on every expression, unit, proof step and name (see [Source positions](#source-positions)).
 - Zero runtime dependencies.
 
 ## SANY compatibility
@@ -51,6 +52,24 @@ and its rules are taken from the SANY sources (`tla2sany/parser/*` in
 | `Dialect::Sany2024` (`--sany-2024`) | releases up to 2.19 (Aug 2024) | `SUBSET`/`UNION`/`DOMAIN` behave as 10–13 (fixed upstream in commit `417491e`), no Unicode |
 
 See [`docs/SANY_NOTES.md`](docs/SANY_NOTES.md) and [`difftest/`](difftest/README.md).
+
+## Source positions
+
+`Expr` and `Unit` are `{ kind, span }` pairs; match on `kind` (`ExprKind`, `UnitKind`). `Module`,
+`Step` and `Name` also have a `span`. A `Span` is half-open, with 1-based lines and columns (counted
+in characters) and byte offsets, so `span.text(src)` is the exact source of a node:
+
+```rust
+use rusted_tlaplus_parser::{parse_module, UnitKind};
+
+let src = "---- MODULE M ----\nNext == x' = x + 1\n====";
+let m = parse_module(src).unwrap();
+let UnitKind::OpDef { def, .. } = &m.units[0].kind else { panic!() };
+assert_eq!(def.name.span.to_string(), "2:1-2:5");
+assert_eq!(def.body.span.text(src), "x' = x + 1");
+```
+
+`==` on AST nodes compares structure and ignores positions.
 
 ## Command-line tool
 

@@ -1,11 +1,110 @@
 //! AST for TLA+ modules and expressions, with a compact `Display` pretty-printer.
-use std::fmt::{self, Display, Formatter};
+//!
+//! Every [`Expr`], [`Unit`], [`Module`], [`Step`] and [`Name`] carries the [`Span`] of source text
+//! it was parsed from. `==` on these types compares structure only and ignores spans, so a module
+//! equals its reparsed pretty-print.
+use std::fmt::{self, Debug, Display, Formatter};
+use std::ops::Deref;
 
-#[derive(Debug, Clone, PartialEq)]
+/// A source position. `line` and `col` are 1-based and `col` counts characters;
+/// `offset` is the 0-based byte offset into the source string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Pos {
+    pub offset: usize,
+    pub line: usize,
+    pub col: usize,
+}
+
+impl Display for Pos {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        write!(f, "{}:{}", self.line, self.col)
+    }
+}
+
+/// A half-open source range: `end` is the position just after the last character.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Span {
+    pub start: Pos,
+    pub end: Pos,
+}
+
+impl Span {
+    /// The text this span covers; `src` must be the string that was parsed.
+    pub fn text<'a>(&self, src: &'a str) -> &'a str {
+        &src[self.start.offset..self.end.offset]
+    }
+}
+
+impl Display for Span {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        write!(f, "{}-{}", self.start, self.end)
+    }
+}
+
+/// Same as `Display`, to keep AST dumps readable.
+impl Debug for Span {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        write!(f, "{self}")
+    }
+}
+
+/// A declared or referenced name and where it appears. Dereferences to `str`.
+#[derive(Clone, Eq)]
+pub struct Name {
+    pub text: String,
+    pub span: Span,
+}
+
+impl Deref for Name {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl PartialEq for Name {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+    }
+}
+
+impl PartialEq<str> for Name {
+    fn eq(&self, other: &str) -> bool {
+        self.text == other
+    }
+}
+
+impl PartialEq<&str> for Name {
+    fn eq(&self, other: &&str) -> bool {
+        self.text == *other
+    }
+}
+
+impl Display for Name {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        write!(f, "{}", self.text)
+    }
+}
+
+impl Debug for Name {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        write!(f, "{:?} @ {}", self.text, self.span)
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Module {
-    pub name: String,
-    pub extends: Vec<String>,
+    pub name: Name,
+    pub extends: Vec<Name>,
     pub units: Vec<Unit>,
+    /// From the `----` of the header to the closing `====`.
+    pub span: Span,
+}
+
+impl PartialEq for Module {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.extends == other.extends && self.units == other.units
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,14 +118,14 @@ pub enum Fixity {
 /// A declared operator: `c`, `F(_, _)`, `_ \prec _`, ...
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpDecl {
-    pub name: String,
+    pub name: Name,
     pub arity: usize,
     pub fixity: Fixity,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpDef {
-    pub name: String,
+    pub name: Name,
     pub fixity: Fixity,
     pub params: Vec<OpDecl>,
     pub body: Expr,
@@ -34,21 +133,35 @@ pub struct OpDef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Instance {
-    pub module: String,
-    pub subs: Vec<(String, Expr)>,
+    pub module: Name,
+    pub subs: Vec<(Name, Expr)>,
+}
+
+/// A module-level unit, or a definition inside `LET` / `DEFINE`.
+/// The span includes a leading `LOCAL` and, for theorems, the proof.
+#[derive(Debug, Clone)]
+pub struct Unit {
+    pub kind: UnitKind,
+    pub span: Span,
+}
+
+impl PartialEq for Unit {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum Unit {
+pub enum UnitKind {
     Constants(Vec<OpDecl>),
-    Variables(Vec<String>),
-    Assume { name: Option<String>, expr: Expr },
-    Theorem { kind: String, name: Option<String>, expr: Expr, proof: Option<Proof> },
+    Variables(Vec<Name>),
+    Assume { name: Option<Name>, expr: Expr },
+    Theorem { kind: String, name: Option<Name>, expr: Expr, proof: Option<Proof> },
     Recursive(Vec<OpDecl>),
     OpDef { local: bool, def: OpDef },
-    FnDef { local: bool, name: String, bounds: Vec<QBound>, body: Expr },
+    FnDef { local: bool, name: Name, bounds: Vec<QBound>, body: Expr },
     Instance { local: bool, inst: Instance },
-    NamedInstance { local: bool, name: String, params: Vec<OpDecl>, inst: Instance },
+    NamedInstance { local: bool, name: Name, params: Vec<OpDecl>, inst: Instance },
     Use { hide: bool, clause: ByClause },
     Module(Module),
 }
@@ -58,7 +171,7 @@ pub enum Unit {
 pub struct ByClause {
     pub only: bool,
     pub facts: Vec<Expr>,
-    pub defs: Vec<String>,
+    pub defs: Vec<Name>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,12 +183,20 @@ pub enum Proof {
 }
 
 /// A numbered proof step `<level>label. kind [proof]`. `level` is a number, `*` or `+`.
-#[derive(Debug, Clone, PartialEq)]
+/// The span covers the header, the step and its proof.
+#[derive(Debug, Clone)]
 pub struct Step {
     pub level: String,
     pub label: Option<String>,
     pub kind: StepKind,
     pub proof: Option<Proof>,
+    pub span: Span,
+}
+
+impl PartialEq for Step {
+    fn eq(&self, other: &Self) -> bool {
+        self.level == other.level && self.label == other.label && self.kind == other.kind && self.proof == other.proof
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,8 +223,8 @@ pub enum Assume {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BoundName {
-    Id(String),
-    Tuple(Vec<String>),
+    Id(Name),
+    Tuple(Vec<Name>),
 }
 
 /// `x, y \in S` (domain `None` for unbounded `\E x : P`).
@@ -141,7 +262,8 @@ pub enum PathElem {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Segment {
-    pub name: String,
+    /// Empty (with an empty span) for an argument list on its own, `A!(x, y)`.
+    pub name: Name,
     pub args: Option<Vec<Expr>>,
 }
 
@@ -152,8 +274,20 @@ pub struct CaseArm {
     pub body: Expr,
 }
 
+#[derive(Debug, Clone)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+impl PartialEq for Expr {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
-pub enum Expr {
+pub enum ExprKind {
     Ident(String),
     Number(String),
     Str(String),
@@ -190,7 +324,7 @@ pub enum Expr {
     AssumeProve { assumes: Vec<Assume>, goal: Box<Expr> },
     /// `Name :: expr` or `Op(a, b) :: expr`.
     Label { label: Box<Expr>, body: Box<Expr> },
-    Lambda { params: Vec<String>, body: Box<Expr> },
+    Lambda { params: Vec<Name>, body: Box<Expr> },
 }
 
 fn join<T: Display>(items: &[T], sep: &str) -> String {
@@ -201,7 +335,7 @@ impl Display for BoundName {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         match self {
             BoundName::Id(s) => write!(f, "{s}"),
-            BoundName::Tuple(v) => write!(f, "<<{}>>", v.join(", ")),
+            BoundName::Tuple(v) => write!(f, "<<{}>>", join(v, ", ")),
         }
     }
 }
@@ -237,8 +371,8 @@ impl Display for Segment {
 
 impl Display for Expr {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        use Expr::*;
-        match self {
+        use ExprKind::*;
+        match &self.kind {
             Ident(s) | Number(s) => write!(f, "{s}"),
             Str(s) => write!(f, "\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")),
             At => write!(f, "@"),
@@ -316,7 +450,7 @@ impl Display for Expr {
             Let { defs, body } => write!(f, "LET {} IN {body}", join(defs, " ")),
             Label { label, body } => write!(f, "{label} :: {body}"),
             AssumeProve { assumes, goal } => write!(f, "ASSUME {} PROVE {goal}", join(assumes, ", ")),
-            Lambda { params, body } => write!(f, "LAMBDA {} : {body}", params.join(", ")),
+            Lambda { params, body } => write!(f, "LAMBDA {} : {body}", join(params, ", ")),
             Junction { kind, items } => {
                 let b = if *kind == self::Junction::And { "/\\" } else { "\\/" };
                 let parts: Vec<String> = items.iter().map(|i| format!("{b} {i}")).collect();
@@ -357,14 +491,14 @@ impl Display for Instance {
 impl Display for Unit {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let loc = |l: &bool| if *l { "LOCAL " } else { "" };
-        match self {
-            Unit::Constants(d) => write!(f, "CONSTANT {}", join(d, ", ")),
-            Unit::Variables(v) => write!(f, "VARIABLE {}", v.join(", ")),
-            Unit::Assume { name, expr } => match name {
+        match &self.kind {
+            UnitKind::Constants(d) => write!(f, "CONSTANT {}", join(d, ", ")),
+            UnitKind::Variables(v) => write!(f, "VARIABLE {}", join(v, ", ")),
+            UnitKind::Assume { name, expr } => match name {
                 Some(n) => write!(f, "ASSUME {n} == {expr}"),
                 None => write!(f, "ASSUME {expr}"),
             },
-            Unit::Theorem { kind, name, expr, proof } => {
+            UnitKind::Theorem { kind, name, expr, proof } => {
                 match name {
                     Some(n) => write!(f, "{kind} {n} == {expr}")?,
                     None => write!(f, "{kind} {expr}")?,
@@ -374,8 +508,8 @@ impl Display for Unit {
                     Some(p) => write!(f, " PROOF {p}"),
                 }
             }
-            Unit::Recursive(d) => write!(f, "RECURSIVE {}", join(d, ", ")),
-            Unit::OpDef { local, def } => {
+            UnitKind::Recursive(d) => write!(f, "RECURSIVE {}", join(d, ", ")),
+            UnitKind::OpDef { local, def } => {
                 write!(f, "{}", loc(local))?;
                 let p = &def.params;
                 match def.fixity {
@@ -391,21 +525,21 @@ impl Display for Unit {
                 }
                 write!(f, " == {}", def.body)
             }
-            Unit::FnDef { local, name, bounds, body } => {
+            UnitKind::FnDef { local, name, bounds, body } => {
                 write!(f, "{}{name}[{}] == {body}", loc(local), join(bounds, ", "))
             }
-            Unit::Instance { local, inst } => write!(f, "{}{inst}", loc(local)),
-            Unit::NamedInstance { local, name, params, inst } => {
+            UnitKind::Instance { local, inst } => write!(f, "{}{inst}", loc(local)),
+            UnitKind::NamedInstance { local, name, params, inst } => {
                 write!(f, "{}{name}", loc(local))?;
                 if !params.is_empty() {
                     write!(f, "({})", join(params, ", "))?;
                 }
                 write!(f, " == {inst}")
             }
-            Unit::Use { hide, clause } => {
+            UnitKind::Use { hide, clause } => {
                 write!(f, "{}{}", if *hide { "HIDE" } else { "USE" }, clause_text(clause))
             }
-            Unit::Module(m) => write!(f, "{m}"),
+            UnitKind::Module(m) => write!(f, "{m}"),
         }
     }
 }
@@ -414,7 +548,7 @@ impl Display for Module {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         writeln!(f, "---- MODULE {} ----", self.name)?;
         if !self.extends.is_empty() {
-            writeln!(f, "EXTENDS {}", self.extends.join(", "))?;
+            writeln!(f, "EXTENDS {}", join(&self.extends, ", "))?;
         }
         for u in &self.units {
             writeln!(f, "{u}")?;
@@ -432,7 +566,7 @@ fn clause_text(c: &ByClause) -> String {
         out += &format!(" {}", join(&c.facts, ", "));
     }
     if !c.defs.is_empty() {
-        out += &format!(" DEF {}", c.defs.join(", "));
+        out += &format!(" DEF {}", join(&c.defs, ", "));
     }
     out
 }
