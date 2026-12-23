@@ -6,12 +6,13 @@
 //! constant, plus the constraints it puts on the parameters ([`Info`]). A definition turns the
 //! constraints on its own parameters into limits on its arguments ([`Def`]).
 //!
-//! Subexpression selectors (`Op!1!2`) are taken to be constants. `docs/SANY_NOTES.md` lists the
-//! differences from SANY.
+//! `docs/SANY_NOTES.md` lists the differences from SANY.
 use crate::ast::*;
 use crate::diag::{Code, Diagnostic};
 use crate::loader::Spec;
-use crate::resolve::{applies_operator, Location, Resolution, Substitution, SymbolId, SymbolKind};
+use crate::resolve::{
+    applies_operator, Location, Resolution, Selected, SelectedParam, Substitution, SymbolId, SymbolKind, Target,
+};
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display, Formatter};
 use std::rc::Rc;
@@ -51,7 +52,7 @@ pub struct Levels {
 
 impl Levels {
     /// The level of the expression with this span, taking operator parameters and bound
-    /// variables to be constants. `None` for expressions inside subexpression selectors.
+    /// variables to be constants.
     pub fn expr(&self, file: usize, span: Span) -> Option<Level> {
         self.exprs.get(&Location { file, span }).copied()
     }
@@ -75,6 +76,11 @@ pub fn check_levels(spec: &Spec, names: &Resolution) -> Levels {
             copies.entry(unit).or_default().push(id);
         }
     }
+    let selected = names.selections().flat_map(|s| match &s.target {
+        Target::Expr(at) | Target::Lambda { body: at, .. } => std::slice::from_ref(at),
+        Target::Items(items) => items,
+        _ => &[],
+    });
     let mut c = Checker {
         spec,
         names,
@@ -85,6 +91,8 @@ pub fn check_levels(spec: &Spec, names: &Resolution) -> Levels {
         recursive: HashSet::new(),
         copies,
         modules: HashMap::new(),
+        selected: selected.map(|at| (*at, None)).collect(),
+        instances: HashMap::new(),
         at: Vec::new(),
         functions: Vec::new(),
         steps: HashMap::new(),
@@ -290,6 +298,10 @@ struct Checker<'s> {
     copies: HashMap<Location, Vec<SymbolId>>,
     /// By the place of the module's name.
     modules: HashMap<Location, Rc<ModuleInfo>>,
+    /// The expressions that selectors pick, once they are checked.
+    selected: HashMap<Location, Option<Info>>,
+    /// The substitutions of each `INSTANCE` unit, and whether its module is constant.
+    instances: HashMap<Location, Rc<(Substitutions, bool)>>,
     /// What `@` stands for, innermost last.
     at: Vec<Info>,
     /// Functions whose own definition is being checked, where they act as bound variables.
@@ -556,9 +568,87 @@ impl<'s> Checker<'s> {
             let def = Rc::new(Def::new(params, self.expr(body)));
             return operator_value(Operator::Def(def), e.span);
         }
-        match self.id(e.span) {
-            Some(id) => operator_value(self.operator(id), e.span),
+        match self.operator_at(self.at_span(e.span)) {
+            Some(op) => operator_value(op, e.span),
             None => Arg { info: Info::default(), operator: None, span: e.span },
+        }
+    }
+
+    /// The operator named at this place.
+    fn operator_at(&mut self, at: Location) -> Option<Operator> {
+        let names = self.names;
+        if let Some(s) = names.selection(at) {
+            return Some(Operator::Def(Rc::new(self.selection(s))));
+        }
+        names.symbol_at(at.file, at.span).map(|id| self.operator(id))
+    }
+
+    /// What a selector picks, as an operator whose parameters are those of the definitions and the
+    /// bound variables around it.
+    fn selection(&mut self, s: &Selected) -> Def {
+        let mut params = Vec::new();
+        for p in &s.params {
+            match p {
+                SelectedParam::Variable(id) => params.push((*id, 0)),
+                SelectedParam::Undefined => {}
+                SelectedParam::Of(id) => params.extend(self.defs.get(id).iter().flat_map(|d| &d.params)),
+            }
+        }
+        let known = |c: &Self, at: &Location| {
+            let mut info = c.selected.get(at).cloned().flatten().unwrap_or_default();
+            if s.by_label {
+                info.non_leibniz.clear();
+            }
+            info
+        };
+        let mut picked = match &s.target {
+            Target::Expr(at) => Operator::Def(Rc::new(Def::new(vec![], known(self, at)))),
+            Target::Items(items) => {
+                let mut all = Info::default();
+                items.iter().for_each(|at| all.merge(&known(self, at)));
+                Operator::Def(Rc::new(Def::new(vec![], all)))
+            }
+            Target::Symbol(id) => Operator::Def(Rc::new(Def::new(vec![], self.defs.get(id).map_or_else(Info::default, |d| d.body.clone())))),
+            Target::Lambda { params, body } => {
+                Operator::Def(Rc::new(Def::new(params.iter().map(|p| (*p, 0)).collect(), known(self, body))))
+            }
+            Target::Operator(at) => self.operator_at(*at).unwrap_or_else(|| Operator::Def(Rc::new(Def::new(vec![], Info::default())))),
+            Target::Other => Operator::Def(Rc::new(Def::new(vec![], Info::default()))),
+        };
+        for unit in s.instances.iter().rev() {
+            let Some(instance) = self.instances.get(unit).cloned() else { continue };
+            let (subs, constant_module) = &*instance;
+            picked = match picked {
+                Operator::Param { id, arity, level } => match subs.get(&id).and_then(|a| a.operator.clone()) {
+                    Some(op) => op,
+                    None => Operator::Param { id, arity, level },
+                },
+                // Built-in operators have no parameters to replace.
+                Operator::Def(d) if d.params.len() < d.max.len() => Operator::Def(d),
+                Operator::Def(d) => {
+                    Operator::Def(Rc::new(Def::new(d.params.clone(), self.substitute(&d.body, subs, *constant_module))))
+                }
+            };
+        }
+        match picked {
+            Operator::Def(d) => {
+                params.extend(&d.params);
+                let mut def = Def::new(params, d.body.clone());
+                if d.params.len() < d.max.len() {
+                    def.info = d.info.clone();
+                    def.max.extend(&d.max);
+                    def.weight.extend(&d.weight);
+                    def.leibniz.extend(&d.leibniz);
+                }
+                def
+            }
+            Operator::Param { id, arity, level } => {
+                let mut def = Def::new(params, apply_param(id, level, &[]));
+                def.max.extend(vec![Temporal; arity]);
+                def.weight.extend(vec![true; arity]);
+                def.leibniz.extend(vec![true; arity]);
+                def
+            }
         }
     }
 
@@ -566,6 +656,9 @@ impl<'s> Checker<'s> {
         let info = self.expr_info(e);
         let at = self.at_span(e.span);
         self.out.exprs.insert(at, info.level);
+        if let Some(known) = self.selected.get_mut(&at) {
+            *known = Some(info.clone());
+        }
         info
     }
 
@@ -693,18 +786,16 @@ impl<'s> Checker<'s> {
 
     fn qualified(&mut self, e: &Expr, segs: &[Segment]) -> Info {
         let args: Vec<&Expr> = segs.iter().flat_map(|s| s.args.iter().flatten()).collect();
-        let complete = self.id(e.span).map(|id| self.names.symbol(id));
-        let selects = complete.is_none_or(|s| s.name.matches('!').count() + 1 != segs.len() || s.params.len() != args.len());
-        if !selects {
-            return self.call(e, &args);
+        let names = self.names;
+        let Some(selected) = names.selection(self.at_span(e.span)) else { return self.call(e, &args) };
+        let def = self.selection(selected);
+        if def.params.is_empty() {
+            return def.info;
         }
-        // The level of a selected subexpression is not known; a constant causes no errors.
-        for a in args {
-            if !matches!(a.kind, ExprKind::Lambda { .. }) {
-                self.expr(a);
-            }
-        }
-        Info::default()
+        let args: Vec<Arg> = args.iter().zip(&def.params).map(|(a, p)| self.operator_arg(a, p.1)).collect();
+        let part = |s: &Segment| if s.name.is_empty() { "(...)".to_string() } else { s.name.to_string() };
+        let name = segs.iter().map(part).collect::<Vec<_>>().join("!");
+        self.apply(e.span, &name, &Operator::Def(Rc::new(def)), &args, &[], &[])
     }
 
     fn except(&mut self, span: Span, base: &Expr, updates: &[(Vec<PathElem>, Expr)]) -> Info {
@@ -1037,6 +1128,7 @@ impl<'s> Checker<'s> {
             let copy = Def::new(params.iter().chain(&def.params).copied().collect(), body);
             self.defs.insert(id, Rc::new(copy));
         }
+        self.instances.insert(self.at_span(unit), Rc::new((subs, module.constant)));
         out
     }
 

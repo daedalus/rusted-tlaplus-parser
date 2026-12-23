@@ -132,3 +132,47 @@ fn proofs() {
     check(&goal("TRUE", "x = y\n<1> @ = x'\n<1> @ = 1"), &[]);
     check("THEOREM ASSUME NEW i \\in []TRUE PROVE TRUE", &[TemporalNewBound]);
 }
+
+#[test]
+fn selectors() {
+    let a = "a(p) == \\E i \\in C : lab(i) :: <<x, x', p, i>>\n";
+    let with = |unit: &str, expected: &[Code]| check(&format!("{a}{unit}"), expected);
+    // the level is that of the picked part, not of the whole definition
+    with("b == a(1)!lab(2)!1'", &[]);
+    with("b == a(1)!lab(2)!2'", &[ArgumentLevel]);
+    with("b == a(1)!lab(2)'", &[ArgumentLevel]);
+    with("b == a(1)!1'", &[]);
+    // arguments count where the picked part uses them
+    with("b == a(x')!lab(2)!3'", &[ArgumentLevel]);
+    with("b == a(x')!lab(2)!1'", &[]);
+    with("b == a(1)!lab(x')!4'", &[ArgumentLevel]);
+    with("b == a(1)!(x')!4'", &[ArgumentLevel]);
+    // the picked part limits its arguments
+    check("a(p) == <<p', p>>\nb == a(x')!1", &[ArgumentLevel]);
+    check("a(p) == <<p', p>>\nb == a(x')!2", &[]);
+    check("a == [][x' = 1]_x\nb == [](a!1)", &[AlwaysAction]);
+    check("f == [i, j \\in C |-> i]\na == f[x', x]\nb == a!2'", &[ArgumentLevel]);
+    check("a == LET g(z) == <<z, x>> IN g(1)\nb == a!:!g(x)'\nc1 == a!:!g(x')'", &[ArgumentLevel]);
+    // through another selection
+    check("a == <<x, <<x', 1>>>>\nb == a!2\nc1 == b!1!2'\nd == b!1!1'", &[ArgumentLevel]);
+    check("RECURSIVE f(_)\nf(n) == <<n, f(n), x'>>\nb == f(1)!1'\nc1 == f(1)!3'", &[ArgumentLevel]);
+}
+
+#[test]
+fn selectors_as_operators() {
+    let on = "On(F(_), z) == F(z)\na == \\E i \\in C : lab(i) :: <<i', x>>\n";
+    check(&format!("{on}b == On(a!lab, x)"), &[]);
+    check(&format!("{on}b == On(a!lab, x')"), &[OperatorCoparameterLevel]);
+    // the operator that `d` passes on
+    check(&format!("{on}d == On(LAMBDA i : i', 1)\nb == d!1!(x)\nc1 == d!1!(x')"), &[ArgumentLevel]);
+}
+
+#[test]
+fn selectors_through_instances() {
+    let m = "---- MODULE I ----\nVARIABLE k\nn(p) == <<k, p, k'>>\nm == n(1)\n====\n";
+    let with = |unit: &str, expected: &[Code]| check(&format!("{m}{unit}"), expected);
+    with("J == INSTANCE I WITH k <- x\na == J!n(1)!1'", &[]);
+    with("J == INSTANCE I WITH k <- x\na == J!n(1)!3'", &[ArgumentLevel]);
+    with("J == INSTANCE I WITH k <- x\na == J!n(x')!2'", &[ArgumentLevel]);
+    with("J(k) == INSTANCE I\na == J(x)!n(1)!1'\nb == J(x)!n(1)!2'", &[]);
+}

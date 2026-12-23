@@ -1,7 +1,9 @@
-"""gen_labels.py OUT N [SEED]: random modules with labels and subexpression selectors, for names_cmp.py.
+"""gen_labels.py [--levels] OUT N [SEED]: random modules with labels and subexpression selectors, for
+names_cmp.py.
 
 Expressions are built together with a tree of their selectable parts. References such as `D1(2)!lab(3)!1`
-follow that tree and mostly stay valid; now and then a step, an argument or a label is wrong.
+follow that tree and mostly stay valid; now and then a step, an argument or a label is wrong. With --levels all names and selectors are valid, but
+expressions contain variables, primes and temporal operators; for names_cmp.py --levels.
 """
 import os
 import random
@@ -22,13 +24,14 @@ class Def:
 
 
 class Gen:
-    def __init__(self, rng):
+    def __init__(self, rng, levels=False):
         self.r = rng
+        self.levels = levels
         self.n = 0
         self.defs = []
         self.vars = []          # variables that expressions may use
         self.open = None        # variables a label must list, or None outside definitions
-        self.wrong = rng.choice([0, 0, 0.02, 0.05])
+        self.wrong = 0 if levels else rng.choice([0, 0, 0.02, 0.05])
 
     def p(self, x):
         return self.r.random() < x
@@ -70,6 +73,10 @@ class Gen:
     def atom(self):
         if self.vars and self.p(0.6):
             return Node(self.r.choice(self.vars))
+        if self.levels and self.p(0.4):
+            if self.p(0.75):
+                return Node("v")
+            return Node("v'", [Node("v")])
         return Node(self.r.choice(["1", "2", "c", "TRUE", '"s"']))
 
     def paren(self, n):
@@ -81,6 +88,8 @@ class Gen:
         if self.open is not None and self.p(0.3) or self.p(self.wrong / 2):
             return self.paren(self.label(d))
         e = lambda: self.expr(d - 1)
+        if self.levels and self.p(0.12):
+            return self.leveled(e)
         k = self.r.randrange(21)
         if k == 0:
             a, b = e(), e()
@@ -140,6 +149,28 @@ class Gen:
         if self.defs:
             return self.reference(d - 1)
         return e()
+
+    def leveled(self, e):
+        k = self.r.randrange(8)
+        if k == 0:
+            a, b = e(), e()
+            return Node("(%s ~> %s)" % (self.wrap(a), self.wrap(b)), [a, b])
+        if k == 1:
+            a, b = e(), e()
+            return Node("WF_(%s)(%s)" % (a.text, b.text), [a, b])
+        if k == 2:
+            names = [self.fresh("x")]
+            body = self.bind(names, e)
+            other = e()
+            lam = Node("LAMBDA %s : %s" % (names[0], body.text), bound=1, body=body, lam=1)
+            return Node("On(%s, %s)" % (lam.text, other.text), [lam, other])
+        if k == 3:
+            other = e()
+            return Node("On(%s, %s)" % (self.r.choice(["ENABLED", "'", "Id", "Next", "UNCHANGED"]), other.text), [Node(""), other])
+        a = e()
+        if k in (4, 5):
+            return Node("%s'" % self.wrap(a), [a])
+        return Node("(%s %s)" % (self.r.choice(["[]", "<>", "ENABLED", "UNCHANGED"]), self.wrap(a)), [a])
 
     def plain(self, n):
         """Labels are not allowed inside EXCEPT."""
@@ -226,6 +257,7 @@ class Gen:
     def reference(self, d, prefix="", chosen=None):
         x = chosen or self.r.choice(self.defs)
         text, n = prefix + x.name + self.args(x.arity, d), x.body
+        bare, arity = prefix.replace("(1)", "") + x.name.replace("(1)", ""), x.arity + ("(1)" in x.name)  # as an operator argument, without arguments
         if n is None:
             return Node(text)
         after_name = True
@@ -238,6 +270,7 @@ class Gen:
                 name = self.r.choice(sorted(labels))
                 n = labels[name]
                 text += "!" + name + self.args(n.label[1], d)
+                bare, arity = bare + "!" + name, arity + n.label[1]
                 n = n.body
                 continue
             inner = n
@@ -246,18 +279,26 @@ class Gen:
             if inner.lets and (not after_name or labels is not None) and self.p(0.7):
                 g = self.r.choice(sorted(inner.lets))
                 text += ("!:" if after_name else "") + "!" + g + self.args(inner.lets[g].arity, d)
+                bare += ("!:" if after_name else "") + "!" + g
+                arity += inner.lets[g].arity
                 n, after_name = inner.lets[g].body, True
                 continue
             s = self.step(n, d)
             if not s:
                 break
+            into = s[0][:2] in ("!(", "!@")
+            bare, arity = bare + ("!@" if into else s[0]), arity + (n if not n.label else inner).bound * into
             text, n, after_name = text + s[0], s[1], False
         if after_name and self.p(0.1):
             text += "!:"
+            bare += "!:"
         if n.lam:
             text += "!" + self.args(n.lam, d)
+            bare, arity = bare + "!@", arity + n.lam
             n = n.body
-        return Node(text, [n])
+        node = Node(text, [n])
+        node.bare, node.arity = bare, arity
+        return node
 
     # ---------- units ----------
     def definition(self, name, d):
@@ -394,30 +435,59 @@ class Gen:
                 out.append(self.theorem(self.r.randint(1, 2)))
         return out
 
+    def instantiated(self):
+        return ", G <- " + self.r.choice(["Id", "SUBSET", "LAMBDA z : <<z, v>>", "LAMBDA z : z = c"])
+
+    def probe(self):
+        """Uses a selector where its level matters."""
+        for _ in range(20 if self.defs else 0):
+            n = self.reference(1)
+            if "!" in n.text.replace("I!", "").replace("I(1)!", "") and hasattr(n, "bare"):
+                break
+        else:
+            return "Probe == 1"
+        if n.arity == 1 and self.p(0.7) or n.arity == 2 and self.p(0.4):
+            args = [self.r.choice(["v", "v'", "c", "<>v"]) for _ in range(n.arity)]
+            return "Probe == %s(%s, %s)" % ("On" if n.arity == 1 else "On2", n.bare, ", ".join(args))
+        return "Probe == " + self.r.choice(["(%s)'", "(%s)'", "ENABLED (%s)", "[](%s)", "<>(%s)", "WF_(%s)(v')", "WF_v(%s)", "{%s}",
+                                            "(%s) /\\ <>v", "Next(%s)"]) % n.text
+
     def module(self, name):
         out = ["---- MODULE %s ----" % name, "EXTENDS Integers", "CONSTANT c", "Pair(a, b) == {a, b}", "Apply(F(_, _), a) == F(a, a)"]
+        if self.levels:
+            out += ["VARIABLE v", "On(F(_), a) == F(a)", "Id(a) == a", "Next(a) == a'", "On2(F(_, _), a, b) == F(a, b)"]
         if self.p(0.3):
-            out.append("---- MODULE Inner ----\nCONSTANT k")
+            constant = self.levels and self.p(0.3)
+            out.append("---- MODULE Inner ----\n%s" % ("VARIABLE k" if self.levels and not constant else "CONSTANT k"))
+            if self.levels and self.p(0.4):
+                out.append("CONSTANT G(_)\nDG(p) == G(<<p, k>>)")
+                self.defs = [Def("DG", 1, Node("", [Node("", [Node("p"), Node("k")])]))]
             self.vars = ["k"]
+            saved, self.levels = self.levels, self.levels and not constant
             out += self.units(3)
             out.append("====")
-            self.vars = []
+            self.vars, self.levels = [], saved
             param = self.p(0.5)
-            out.append("I%s == INSTANCE Inner WITH k <- %s" % (("(i)", "i") if param else ("", "c")))
+            out.append("I%s == INSTANCE Inner WITH k <- %s%s" % ((("(i)", "i") if param else ("", self.r.choice(["c", "v"]) if self.levels else "c")) + (
+                self.instantiated() if "CONSTANT G(_)" in "\n".join(out) else "",)))
             prefix = "I(1)!" if param else "I!"
             self.defs = [Def(prefix + x.name, x.arity, x.body) for x in self.defs]
         out += self.units(self.r.randint(2, 4))
+        if self.levels:
+            out.append(self.probe())
         return "\n".join(out + ["===="]) + "\n"
 
 
 def main():
+    levels = "--levels" in sys.argv
+    sys.argv = [a for a in sys.argv if a != "--levels"]
     out, n = sys.argv[1], int(sys.argv[2])
     seed = int(sys.argv[3]) if len(sys.argv) > 3 else 1
     os.makedirs(out, exist_ok=True)
     for i in range(n):
         name = "L%05d" % i
         with open(os.path.join(out, name + ".tla"), "w") as f:
-            f.write(Gen(random.Random(seed * 1000003 + i)).module(name))
+            f.write(Gen(random.Random(seed * 1000003 + i), levels).module(name))
 
 
 main()

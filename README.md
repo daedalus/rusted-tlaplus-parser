@@ -110,7 +110,7 @@ assert_eq!(x.declared.unwrap().span.to_string(), "3:10-3:11");
 A TLA+ expression is a constant, a state function, an action or a temporal formula. `check_levels`
 computes this level for each expression and reports the ones that are used where their level is not
 allowed, such as `(x')'` or `[](x' = x + 1)`. Like SANY, it follows levels through definitions,
-operator arguments and `INSTANCE ... WITH`.
+operator arguments, selectors such as `Op!1` and `INSTANCE ... WITH`.
 
 ```rust
 use rusted_tlaplus_parser::{check_levels, resolve, Code, Level, Loader, UnitKind};
@@ -199,6 +199,7 @@ The same with level checking turned on:
 |-----|------:|-----------:|
 | real specs: `tlaplus/Examples` | 430 | 0 |
 | random modules stressing levels | 18,000 | 95 |
+| random modules using selectors where levels matter (`difftest/gen_labels.py --levels`) | 22,000 | 23, all known differences |
 | `.tla` files of the `tlaplus` and `tlapm` repositories | 1,589 | 7 |
 
 Of the 95, 83 are valid modules that SANY cannot parse, 9 are false alarms of SANY about `RECURSIVE`

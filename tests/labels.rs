@@ -30,6 +30,7 @@ fn label_parameters() {
     // the operator's own parameters are given with the operator: `A(1)!lab`
     assert_eq!(codes("A(p) == lab(p) :: p"), [Code::LabelExtraParameter]);
     assert_eq!(codes("A == lab(q) :: 1"), [Code::LabelExtraParameter]);
+    assert_eq!(codes("A == lab(q) :: 1\nB == A!lab(1)"), [Code::LabelExtraParameter]); // reported once
     // only variables bound since the enclosing label or definition count
     assert_eq!(codes("A == \\A x \\in {} : la(x) :: \\E y : lb(y) :: x = y"), []);
     assert_eq!(codes("A == \\A x \\in {} : LET g == lab :: x IN g"), []);

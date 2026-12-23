@@ -76,13 +76,49 @@ pub enum Substitution {
     Implicit(SymbolId),
 }
 
+/// What a name with selectors, such as `Op(1)!lab(2)!3`, picks.
+#[derive(Debug, Clone)]
+pub(crate) struct Selected {
+    /// What the arguments in the name stand for, in order.
+    pub params: Vec<SelectedParam>,
+    /// The units of the instances that the picked part belongs to, outermost first.
+    pub instances: Vec<Location>,
+    pub target: Target,
+    /// The name ends with a label.
+    pub by_label: bool,
+    expression: Option<Location>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SelectedParam {
+    /// The parameters of this definition.
+    Of(SymbolId),
+    Variable(SymbolId),
+    /// A label parameter that was reported as undefined.
+    Undefined,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Target {
+    Expr(Location),
+    /// Expressions side by side, such as `x, y` in `f[x, y]`.
+    Items(Vec<Location>),
+    /// A definition inside a `LET`, or a whole function, theorem or step.
+    Symbol(SymbolId),
+    /// The name of an operator given as an argument.
+    Operator(Location),
+    Lambda { params: Vec<SymbolId>, body: Location },
+    /// Something that only a fact can be, such as `NEW x`.
+    Other,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Resolution {
     symbols: Vec<Symbol>,
     refs: HashMap<Location, SymbolId>,
     instances: HashMap<Location, Vec<(SymbolId, Substitution)>>,
     module_symbols: HashMap<Location, Vec<SymbolId>>,
-    selected: HashMap<Location, Location>,
+    selected: HashMap<Location, Selected>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -113,7 +149,15 @@ impl Resolution {
     /// `Op!lab` or `Op!1`, given its span. Its parameters and bound variables stand for the
     /// arguments in the name.
     pub fn selected_at(&self, file: usize, span: Span) -> Option<Location> {
-        self.selected.get(&Location { file, span }).copied()
+        self.selection(Location { file, span })?.expression
+    }
+
+    pub(crate) fn selection(&self, at: Location) -> Option<&Selected> {
+        self.selected.get(&at)
+    }
+
+    pub(crate) fn selections(&self) -> impl Iterator<Item = &Selected> {
+        self.selected.values()
     }
 
     /// The substitutions made by the `INSTANCE` whose unit has this span: one for each constant
@@ -738,9 +782,7 @@ impl<'s> Resolver<'s> {
         if found.at + 1 < segs.len() {
             if let Some(selection) = self.select(segs, found, span, usage) {
                 let at = self.at(span);
-                if let Some(expression) = self.selected_location(&selection) {
-                    self.out.selected.insert(at, expression);
-                }
+                self.out.selected.insert(at, self.selected(&selection));
                 self.selections.insert(at, selection);
             }
             return;

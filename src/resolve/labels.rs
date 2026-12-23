@@ -8,7 +8,7 @@ pub(super) type LabelSet = HashMap<String, usize>;
 
 #[derive(Debug)]
 pub(super) struct Label<'s> {
-    arity: usize,
+    params: Vec<SelectedParam>,
     body: Place<'s>,
     inner: LabelSet,
     /// Set when the label is in the scope of a `NEW` in this goal's `ASSUME`.
@@ -67,7 +67,7 @@ enum Node<'s> {
     /// Expressions side by side: the arguments of `f[x, y]` or of a proof step.
     Items(&'s [Expr]),
     /// The name of an operator with this arity, given as an argument.
-    Operator(usize),
+    Operator(usize, &'s Expr),
     /// A `NEW` declaration.
     New,
     /// A field name, which SANY represents as a string.
@@ -79,14 +79,26 @@ enum Node<'s> {
 pub(super) struct Selection<'s> {
     /// `None` when the chain ends with the name of a `LET` definition.
     place: Option<Place<'s>>,
-    /// Arguments for the parameters and bound variables met on the way.
+    /// The last definition whose name is part of the chain.
+    symbol: SymbolId,
+    trail: Trail<'s>,
+    by_label: bool,
+}
+
+/// What a chain of selectors met on the way.
+#[derive(Clone, Default)]
+struct Trail<'s> {
+    params: Vec<SelectedParam>,
+    /// Arguments for `params`.
     args: Vec<&'s Expr>,
+    /// The `INSTANCE` units whose substitutions apply, outermost first.
+    instances: Vec<Location>,
 }
 
 /// The parts of a node that can be selected.
 enum Parts<'s> {
     Args(Vec<Node<'s>>),
-    Bound { names: usize, domains: Vec<&'s Expr>, body: Option<&'s Expr> },
+    Bound { variables: Vec<SymbolId>, domains: Vec<&'s Expr>, body: Option<&'s Expr> },
     /// `!i!j`: guard or body of an arm.
     Case(&'s [CaseArm]),
     AssumeProve { assumes: &'s [Assume], goal: &'s Expr, of: Option<usize> },
@@ -126,11 +138,6 @@ fn operand(part: &str, count: usize) -> Option<usize> {
         ">>" if count == 2 => Some(1),
         _ => part.parse::<usize>().ok()?.checked_sub(1).filter(|i| *i < count),
     }
-}
-
-fn count_names<'a>(names: impl IntoIterator<Item = &'a BoundName>) -> usize {
-    let len = |n: &BoundName| if let BoundName::Tuple(v) = n { v.len() } else { 1 };
-    names.into_iter().map(len).sum()
 }
 
 /// Parentheses have no node of their own in SANY.
@@ -191,8 +198,9 @@ impl<'s> Resolver<'s> {
             r.assertion(body);
         });
         self.label_parameters(name, args, label.span);
+        let param = |a: &Expr| self.out.refs.get(&self.at(a.span)).map_or(SelectedParam::Undefined, |id| SelectedParam::Variable(*id));
         let new = Label {
-            arity: args.len(),
+            params: args.iter().map(param).collect(),
             body: Place { file: self.file, node: Node::Expr(body) },
             inner,
             under_new_of: self.goal.filter(|_| self.goal_after_new),
@@ -291,7 +299,7 @@ impl<'s> Resolver<'s> {
     /// Follows the segments after `found`. Returns `None` after reporting a problem.
     pub(super) fn select(&mut self, segs: &[Part<'s>], found: Found<'s>, span: Span, usage: Use) -> Option<Selection<'s>> {
         let Found { mut symbol, at: mut i, args: mut name_args } = found;
-        let (mut args, mut params) = (Vec::new(), 0);
+        let mut trail = Trail::default();
         let place = loop {
             let source = self.source(symbol);
             let Some(Body { place, mut labels }) = self.bodies.get(&source).cloned() else {
@@ -299,8 +307,13 @@ impl<'s> Resolver<'s> {
                 self.report(Code::InvalidSelector, span, message);
                 return None;
             };
-            params += self.sym(symbol).params.len();
-            args.append(&mut name_args);
+            trail.params.push(SelectedParam::Of(symbol));
+            trail.args.append(&mut name_args);
+            let mut copy = symbol;
+            while let Some(original) = self.sym(copy).instance_of {
+                trail.instances.extend(self.sym(copy).declared);
+                copy = original;
+            }
             i += 1;
             let mut last_label = None;
             while let Some((name, label_args)) = segs.get(i).filter(|(part, _)| is_name(part)) {
@@ -310,8 +323,8 @@ impl<'s> Resolver<'s> {
                     return None;
                 };
                 self.label_reference(label, name, *label_args, span, usage)?;
-                args.extend(label_args.unwrap_or(&[]));
-                params += self.labels[label].arity;
+                trail.args.extend(label_args.unwrap_or(&[]));
+                trail.params.extend(&self.labels[label].params);
                 labels = self.labels[label].inner.clone();
                 last_label = Some(label);
                 i += 1;
@@ -322,7 +335,7 @@ impl<'s> Resolver<'s> {
             }
             let mut previous = if last_label.is_some() { Previous::Label } else { Previous::Name };
             let next_name = loop {
-                if let Err((code, message)) = self.step_into(&mut place, segs, &mut i, previous, &mut params, &mut args) {
+                if let Err((code, message)) = self.step_into(&mut place, segs, &mut i, previous, &mut trail) {
                     self.report(code, span, message);
                     return None;
                 }
@@ -348,22 +361,26 @@ impl<'s> Resolver<'s> {
             let Some(scope) = next_name else { break Some(place) };
             let next = self.find_operator(segs, i, Some(&scope), span, usage)?;
             if next.at + 1 == segs.len() {
-                params += self.sym(next.symbol).params.len();
-                args.extend(next.args);
+                trail.params.push(SelectedParam::Of(next.symbol));
+                trail.args.extend(next.args);
+                symbol = next.symbol;
                 break None;
             }
             Found { symbol, at: i, args: name_args } = next;
         };
         let by_label = segs.last().is_some_and(|(part, _)| is_name(part));
-        self.check_selection(place, by_label, params, args, span, usage)
+        let selection = Selection { place, symbol, trail, by_label };
+        self.check_selection(&selection, span, usage)?;
+        Some(selection)
     }
 
     /// Checks that a selected part suits its use.
-    fn check_selection(
-        &mut self, place: Option<Place<'s>>, by_label: bool, params: usize, args: Vec<&'s Expr>, span: Span, usage: Use,
-    ) -> Option<Selection<'s>> {
+    fn check_selection(&mut self, selection: &Selection<'s>, span: Span, usage: Use) -> Option<()> {
+        let &Selection { place, by_label, ref trail, .. } = selection;
+        let count = |p: &SelectedParam| if let SelectedParam::Of(id) = p { self.sym(*id).params.len() } else { 1 };
+        let (params, args) = (trail.params.iter().map(count).sum::<usize>(), trail.args.len());
         let operator_arity = place.and_then(|p| match p.node {
-            Node::Operator(n) => Some(n),
+            Node::Operator(n, _) => Some(n),
             Node::Expr(e) => match &strip(e).kind {
                 ExprKind::Lambda { params, .. } => Some(params.len()),
                 _ => None,
@@ -400,19 +417,20 @@ impl<'s> Resolver<'s> {
                 Some((Code::InvalidSelector, "this selects an operator, not an expression".to_string()))
             }
             _ => {
-                let message = || format!("{params} argument(s) needed for the parameters and bound variables, but {} given", args.len());
-                (params != args.len()).then(|| (Code::SelectorArgumentCount, message()))
+                let message = || format!("{params} argument(s) needed for the parameters and bound variables, but {args} given");
+                (params != args).then(|| (Code::SelectorArgumentCount, message()))
             }
         };
         if let Some((code, message)) = problem {
             self.report(code, span, message);
             return None;
         }
-        Some(Selection { place, args })
+        Some(())
     }
 
     fn label_reference(&mut self, label: usize, name: &str, args: Args<'s>, span: Span, usage: Use) -> Option<()> {
-        let Label { arity, under_new_of, .. } = self.labels[label];
+        let Label { ref params, under_new_of, .. } = self.labels[label];
+        let arity = params.len();
         if under_new_of.is_some_and(|g| !self.goals[g].assumptions_visible()) {
             let message = format!("label `{name}` is in the scope of a NEW declaration that is not visible here");
             self.report(Code::InvalidSelector, span, message);
@@ -442,8 +460,7 @@ impl<'s> Resolver<'s> {
 
     /// Replaces `place` by the part of it that `segs[*i]` selects.
     fn step_into(
-        &mut self, place: &mut Place<'s>, segs: &[Part<'s>], i: &mut usize, previous: Previous, params: &mut usize,
-        args: &mut Vec<&'s Expr>,
+        &mut self, place: &mut Place<'s>, segs: &[Part<'s>], i: &mut usize, previous: Previous, trail: &mut Trail<'s>,
     ) -> Result<(), Failure> {
         let (part, part_args) = segs[*i];
         let is_last = *i + 1 == segs.len();
@@ -464,21 +481,22 @@ impl<'s> Resolver<'s> {
                 return Ok(());
             }
         }
-        place.node = match self.parts(place)? {
+        place.node = match self.parts(place, &mut trail.instances)? {
             Parts::None => return invalid(format!("`{}` has no subexpressions to select", path(&segs[..*i]))),
             Parts::Args(nodes) => match operand(part, nodes.len()) {
                 Some(n) => nodes[n],
                 None => return missing(),
             },
-            Parts::Bound { names, domains, body } => {
+            Parts::Bound { variables, domains, body } => {
+                let names = variables.len();
                 if part == "@" || part.is_empty() {
-                    *params += names;
+                    trail.params.extend(variables.into_iter().map(SelectedParam::Variable));
                     if let Some(given) = part_args.filter(|_| part.is_empty()) {
                         if given.len() != names {
                             return invalid(format!("{names} variable(s) are bound here, but {} argument(s) given", given.len()));
                         }
                         self.exprs(given);
-                        args.extend(given);
+                        trail.args.extend(given);
                     }
                     match body {
                         Some(body) => Node::Expr(body),
@@ -521,7 +539,7 @@ impl<'s> Resolver<'s> {
         Ok(())
     }
 
-    fn parts(&self, place: &mut Place<'s>) -> Result<Parts<'s>, Failure> {
+    fn parts(&self, place: &mut Place<'s>, instances: &mut Vec<Location>) -> Result<Parts<'s>, Failure> {
         use ExprKind::*;
         let mut goal = None;
         let e = match place.node {
@@ -531,8 +549,8 @@ impl<'s> Resolver<'s> {
                 statement
             }
             Node::Items(es) => return Ok(Parts::Args(es.iter().map(Node::Expr).collect())),
-            Node::Binder(bounds, body) => return Ok(binder(bounds, body)),
-            Node::Operator(_) | Node::New | Node::Text => return Ok(Parts::None),
+            Node::Binder(bounds, body) => return Ok(self.binder(place.file, bounds, body)),
+            Node::Operator(..) | Node::New | Node::Text => return Ok(Parts::None),
         };
         let nodes = |es: &[&'s Expr]| Parts::Args(es.iter().map(|e| Node::Expr(e)).collect());
         let list = |es: &'s [Expr]| Parts::Args(es.iter().map(Node::Expr).collect());
@@ -545,7 +563,7 @@ impl<'s> Resolver<'s> {
         let applied = |args: Vec<&'s Expr>| {
             let arities = symbol.map_or(&[][..], |s| &s.params);
             let node = |(i, e): (usize, &'s Expr)| match arities.get(i) {
-                Some(&n) if n > 0 && !matches!(e.kind, Lambda { .. }) => Node::Operator(n),
+                Some(&n) if n > 0 && !matches!(e.kind, Lambda { .. }) => Node::Operator(n, e),
                 _ => Node::Expr(e),
             };
             Parts::Args(args.into_iter().enumerate().map(node).collect())
@@ -553,18 +571,19 @@ impl<'s> Resolver<'s> {
         Ok(match &e.kind {
             Paren(x) | Label { body: x, .. } | Bracket(x) => {
                 place.node = Node::Expr(x);
-                return self.parts(place);
+                return self.parts(place, instances);
             }
             Number(_) | Str(_) | At | Ident(_) => Parts::None,
             Qualified(_) if self.selections.contains_key(&at) => {
                 let s = &self.selections[&at];
                 match s.place {
-                    Some(p) if s.args.is_empty() => {
+                    Some(p) if s.trail.args.is_empty() => {
                         // The selected expression counts as the single operand of this one.
                         place.file = p.file;
+                        instances.extend(&s.trail.instances);
                         Parts::Args(vec![p.node])
                     }
-                    _ => applied(s.args.clone()),
+                    _ => applied(s.trail.args.clone()),
                 }
             }
             Apply { .. } | Qualified(_) | Prefix { .. } | Postfix { .. } | Infix { .. } if !has_operands => Parts::None,
@@ -582,11 +601,11 @@ impl<'s> Resolver<'s> {
             Field { base, .. } => Parts::Args(vec![Node::Expr(base), Node::Text]),
             Tuple(es) | SetEnum(es) | Junction { items: es, .. } => list(es),
             SetFilter { name, domain, pred } => {
-                Parts::Bound { names: count_names([name]), domains: vec![domain], body: Some(pred) }
+                Parts::Bound { variables: self.variables(place.file, [name]), domains: vec![domain], body: Some(pred) }
             }
-            SetMap { expr: body, bounds } | FnCons { bounds, body } | Quant { bounds, body, .. } => binder(bounds, Some(body)),
+            SetMap { expr: body, bounds } | FnCons { bounds, body } | Quant { bounds, body, .. } => self.binder(place.file, bounds, Some(body)),
             Choose { name, domain, body } => Parts::Bound {
-                names: count_names([name]),
+                variables: self.variables(place.file, [name]),
                 domains: domain.iter().map(|d| &**d).collect(),
                 body: Some(body),
             },
@@ -600,24 +619,60 @@ impl<'s> Resolver<'s> {
             Case { arms } => Parts::Case(arms),
             Let { body, .. } => nodes(&[body]),
             AssumeProve { assumes, goal: prove } => Parts::AssumeProve { assumes, goal: prove, of: goal },
-            Lambda { params, body } => Parts::Bound { names: params.len(), domains: vec![], body: Some(body) },
+            Lambda { params, body } => Parts::Bound {
+                variables: self.names(place.file, params),
+                domains: vec![],
+                body: Some(body),
+            },
         })
     }
 
-    /// Where the expression picked by a selection is, if it is an expression.
-    pub(super) fn selected_location(&self, s: &Selection<'s>) -> Option<Location> {
-        s.place.and_then(|p| match p.node {
-            Node::Expr(e) | Node::Goal { statement: e, .. } => Some(Location { file: p.file, span: e.span }),
-            _ => None,
-        })
+    fn names<'a>(&self, file: usize, names: impl IntoIterator<Item = &'a Name>) -> Vec<SymbolId> {
+        names.into_iter().map(|n| self.out.refs[&Location { file, span: n.span }]).collect()
     }
-}
 
-fn binder<'s>(bounds: &'s [QBound], body: Option<&'s Expr>) -> Parts<'s> {
-    Parts::Bound {
-        names: count_names(bounds.iter().flat_map(|b| &b.names)),
-        domains: bounds.iter().filter_map(|b| b.domain.as_ref()).collect(),
-        body,
+    fn variables<'a>(&self, file: usize, names: impl IntoIterator<Item = &'a BoundName>) -> Vec<SymbolId> {
+        let split = |n: &'a BoundName| match n {
+            BoundName::Id(n) => std::slice::from_ref(n),
+            BoundName::Tuple(v) => v,
+        };
+        self.names(file, names.into_iter().flat_map(split))
+    }
+
+    fn binder(&self, file: usize, bounds: &'s [QBound], body: Option<&'s Expr>) -> Parts<'s> {
+        Parts::Bound {
+            variables: self.variables(file, bounds.iter().flat_map(|b| &b.names)),
+            domains: bounds.iter().filter_map(|b| b.domain.as_ref()).collect(),
+            body,
+        }
+    }
+
+    /// The part of a selection that later passes need.
+    pub(super) fn selected(&self, s: &Selection<'s>) -> Selected {
+        let at = |p: &Place, e: &Expr| Location { file: p.file, span: e.span };
+        let source = self.source(s.symbol);
+        let (target, expression) = match &s.place {
+            None => (Target::Symbol(s.symbol), None),
+            Some(p) => match p.node {
+                Node::Goal { statement, whole: false, .. } => (Target::Expr(at(p, statement)), Some(at(p, statement))),
+                Node::Goal { statement, .. } => (Target::Symbol(source), Some(at(p, statement))),
+                Node::Expr(e) => {
+                    let target = match &strip(e).kind {
+                        ExprKind::Lambda { params, body } => {
+                            Target::Lambda { params: self.names(p.file, params), body: at(p, body) }
+                        }
+                        _ => Target::Expr(at(p, e)),
+                    };
+                    (target, Some(at(p, e)))
+                }
+                Node::Operator(_, e) => (Target::Operator(at(p, e)), None),
+                Node::Items(es) => (Target::Items(es.iter().map(|e| at(p, e)).collect()), None),
+                Node::Binder(..) => (Target::Symbol(source), None),
+                _ => (Target::Other, None),
+            },
+        };
+        let Trail { params, instances, .. } = s.trail.clone();
+        Selected { params, instances, target, by_label: s.by_label, expression }
     }
 }
 

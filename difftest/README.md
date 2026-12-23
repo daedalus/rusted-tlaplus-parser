@@ -77,5 +77,8 @@ python3 gen_labels.py /tmp/labels 6000 1
 python3 names_cmp.py ../target/release/names pv:tla2tools.jar /tmp/labels
 ```
 
+  With `--levels` as its first argument, `gen_labels.py` adds variables, primes and temporal operators, and
+  uses a selector where its level matters. Compare these with `names_cmp.py --levels`.
+
 - `gen_tokens.py DIR N SEED` writes unusual uses of operators as names, selectors, keywords as fields,
   proof steps and `ASSUME` items. Compare parse-level verdicts with `PV.java`.

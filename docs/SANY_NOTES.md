@@ -102,6 +102,9 @@ before the label must satisfy `prec(stackOp, lastOp)`, otherwise the label would
   by state functions or actions. In any other module they must be replaced by constants.
 - `INSTANCE M WITH F <- Op` requires that `Op(e)` only depends on the value of `e` (4244), which
   excludes `'`, `ENABLED`, `UNCHANGED`, `[]` and operators that apply these to their parameter.
+- What a selector such as `Op(1)!lab(2)!3` picks is checked like a `LAMBDA` applied to the arguments. Its
+  parameters are those of the definitions and the bound variables on the way, its body is the picked
+  part, after the substitutions of any `INSTANCE` it came through.
 - The definitions from a `RECURSIVE` declaration to the last operator it declares are checked twice,
   first assuming that the declared operators are constant, then with the highest level found.
 
@@ -111,4 +114,5 @@ before the label must satisfy `prec(stackOp, lastOp)`, otherwise the label would
   state function. This crate repeats the check until nothing changes, so each operator has its own
   level.
 - SANY does not check the bodies of `LAMBDA`s in the second pass, so it can miss an error there.
-- Subexpression selectors (`Op!lab`, `Op!1!2`) are taken to be constants, so errors can be missed.
+- If the statement of a theorem has a label, as in `THEOREM T == lab :: []P`, SANY does not apply the rules
+  for proofs of temporal formulas (4352 and similar). This crate does.
