@@ -130,3 +130,27 @@ pub fn prefix_for(d: Dialect, s: &str) -> Option<OpInfo> {
     }
     Some(i)
 }
+
+/// The spelling SANY uses for an operator that can be written several ways, e.g. `<=>` and
+/// `\equiv`. Two spellings name the same operator exactly when their canonical names are equal.
+pub fn canonical(s: &str) -> &str {
+    match s {
+        "~" | "\\neg" => "\\lnot",
+        "/\\" => "\\land",
+        "\\/" => "\\lor",
+        "<=>" => "\\equiv",
+        "#" => "/=",
+        "<=" | "=<" => "\\leq",
+        ">=" => "\\geq",
+        "\\X" => "\\times",
+        "\\cap" => "\\intersect",
+        "\\cup" => "\\union",
+        "\\circ" => "\\o",
+        "(+)" => "\\oplus",
+        "(-)" => "\\ominus",
+        "(.)" => "\\odot",
+        "(/)" => "\\oslash",
+        "(\\X)" => "\\otimes",
+        _ => s,
+    }
+}

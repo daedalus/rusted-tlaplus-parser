@@ -37,3 +37,48 @@ Both can be tested: the parser has `--sany-2024` for the old behaviour.
   `javac -cp tla2tools.jar -d pv PV.java && java -cp pv:tla2tools.jar PV < files.txt`
 - Parser binary and flags: `TLA_BIN=target/debug/rusted-tlaplus-parser TLA_FLAGS=--sany-2024`.
 - `corpus_cmp.py ROOT...` compares both on a directory tree of real specs (e.g. `tlaplus/Examples`), stubbing unresolved modules.
+
+## Round 5 (module loading and name resolution)
+- `SemV.java` is `PV.java` for the semantic pass: it prints `ok`, `syntax` or SANY's error codes, without
+  level checking. `src/bin/names.rs` prints the same for this crate.
+- `gen_names.py DIR N SEED` writes random modules that stress scoping: parameters, `LET`, `RECURSIVE`,
+  `INSTANCE`, nested modules, operator arguments and proofs.
+- `names_cmp.py NAMES_BIN CLASSPATH DIR [LIBDIR...]` compares verdicts and codes (14,000 modules in ~30 s):
+
+```
+javac -cp tla2tools.jar -d pv SemV.java
+python3 gen_names.py /tmp/names 14000 1
+python3 names_cmp.py ../target/release/names pv:tla2tools.jar /tmp/names
+```
+
+The specs under `tlatools/org.lamport.tlatools/test/tla2sany/semantic/error_corpus` in `tlaplus/tlaplus`
+have examples for each error code. For loading and names (42xx, 4350-4357) this crate reports the
+expected code on all of them.
+
+## Round 6 (levels)
+- `SemV`, `names` and `names_cmp.py` take `--levels` as their first argument to check levels too.
+- `gen_levels.py DIR N SEED` writes random modules in which all names resolve and expressions
+  sometimes have the wrong level: temporal operators, operator arguments, `RECURSIVE`, `INSTANCE`
+  with substitutions, and proofs.
+
+```
+python3 gen_levels.py /tmp/levels 6000 1
+python3 names_cmp.py --levels ../target/release/names pv:tla2tools.jar /tmp/levels
+```
+
+This crate reports the expected code for all level errors in SANY's error corpus.
+
+## Round 7 (labels and selectors)
+- `gen_labels.py DIR N SEED` writes random modules with labels and with names such as `D(1)!lab(2)!3`,
+  which follow the selected definitions and mostly stay valid. Compare them like those of round 5:
+
+```
+python3 gen_labels.py /tmp/labels 6000 1
+python3 names_cmp.py ../target/release/names pv:tla2tools.jar /tmp/labels
+```
+
+  With `--levels` as its first argument, `gen_labels.py` adds variables, primes and temporal operators, and
+  uses a selector where its level matters. Compare these with `names_cmp.py --levels`.
+
+- `gen_tokens.py DIR N SEED` writes unusual uses of operators as names, selectors, keywords as fields,
+  proof steps and `ASSUME` items. Compare parse-level verdicts with `PV.java`.

@@ -48,20 +48,20 @@ fn full_module() {
 #[test]
 fn precedence_ranges() {
     // `+` (10) is lower than `-` (11): a + (b - c)
-    match e("a + b - c") {
-        Expr::Infix { op, rhs, .. } => {
+    match e("a + b - c").kind {
+        ExprKind::Infix { op, rhs, .. } => {
             assert_eq!(op, "+");
-            assert!(matches!(*rhs, Expr::Infix { ref op, .. } if op == "-"));
+            assert!(matches!(rhs.kind, ExprKind::Infix { ref op, .. } if op == "-"));
         }
         other => panic!("{other:?}"),
     }
     // left associativity of /\ and *
-    assert!(matches!(e("a /\\ b /\\ c"), Expr::Infix { lhs, .. } if matches!(*lhs, Expr::Infix { .. })));
-    assert!(matches!(e("a * b * c"), Expr::Infix { lhs, .. } if matches!(*lhs, Expr::Infix { .. })));
+    assert!(matches!(e("a /\\ b /\\ c").kind, ExprKind::Infix { lhs, .. } if matches!(lhs.kind, ExprKind::Infix { .. })));
+    assert!(matches!(e("a * b * c").kind, ExprKind::Infix { lhs, .. } if matches!(lhs.kind, ExprKind::Infix { .. })));
     // `=` (5) binds tighter than `/\` (3) and `~` (4)
     assert_eq!(show("~a = b /\\ c"), "~a = b /\\ c");
-    assert!(matches!(e("~a = b"), Expr::Prefix { .. }));
-    assert!(matches!(e("a => b /\\ c"), Expr::Infix { op, .. } if op == "=>"));
+    assert!(matches!(e("~a = b").kind, ExprKind::Prefix { .. }));
+    assert!(matches!(e("a => b /\\ c").kind, ExprKind::Infix { op, .. } if op == "=>"));
 }
 
 #[test]
@@ -77,18 +77,18 @@ fn precedence_conflicts() {
 #[test]
 fn junction_lists() {
     let src = "\\/ /\\ x = 1\n   /\\ y' = 2\n\\/ /\\ x = 3\n   /\\ y' = 4\n\\/ z";
-    match e(src) {
-        Expr::Junction { kind: Junction::Or, items } => {
+    match e(src).kind {
+        ExprKind::Junction { kind: Junction::Or, items } => {
             assert_eq!(items.len(), 3);
-            assert!(matches!(&items[0], Expr::Junction { kind: Junction::And, items } if items.len() == 2));
-            assert!(matches!(&items[2], Expr::Ident(_)));
+            assert!(matches!(&items[0].kind, ExprKind::Junction { kind: Junction::And, items } if items.len() == 2));
+            assert!(matches!(&items[2].kind, ExprKind::Ident(_)));
         }
         other => panic!("{other:?}"),
     }
     // same-line bullets are plain infix operators
-    assert!(matches!(e("a /\\ b"), Expr::Infix { .. }));
+    assert!(matches!(e("a /\\ b").kind, ExprKind::Infix { .. }));
     // a bullet list nested in an item with extra-indented infix continuation
-    assert!(matches!(e("/\\ a\n   /\\ b\n/\\ c"), Expr::Junction { ref items, .. } if items.len() == 2));
+    assert!(matches!(e("/\\ a\n   /\\ b\n/\\ c").kind, ExprKind::Junction { ref items, .. } if items.len() == 2));
 }
 
 #[test]
@@ -103,32 +103,32 @@ fn quantifiers_and_sets() {
     assert_eq!(show("\\E x, y \\in S : P(x, y)"), "\\E x, y \\in S : P(x, y)");
     assert_eq!(show("\\E x : x > 1"), "\\E x : x > 1");
     assert_eq!(show("\\E <<a, b>> \\in S : a = b"), "\\E <<a, b>> \\in S : a = b");
-    assert!(matches!(e("{x \\in S : x > 1}"), Expr::SetFilter { .. }));
-    assert!(matches!(e("{x * 2 : x \\in S}"), Expr::SetMap { .. }));
-    assert!(matches!(e("{x \\in S, y}"), Expr::SetEnum(ref v) if v.len() == 2));
-    assert!(matches!(e("{}"), Expr::SetEnum(ref v) if v.is_empty()));
-    assert!(matches!(e("CHOOSE x \\in S : TRUE"), Expr::Choose { .. }));
+    assert!(matches!(e("{x \\in S : x > 1}").kind, ExprKind::SetFilter { .. }));
+    assert!(matches!(e("{x * 2 : x \\in S}").kind, ExprKind::SetMap { .. }));
+    assert!(matches!(e("{x \\in S, y}").kind, ExprKind::SetEnum(ref v) if v.len() == 2));
+    assert!(matches!(e("{}").kind, ExprKind::SetEnum(ref v) if v.is_empty()));
+    assert!(matches!(e("CHOOSE x \\in S : TRUE").kind, ExprKind::Choose { .. }));
 }
 
 #[test]
 fn brackets() {
-    assert!(matches!(e("[a |-> 1, b |-> 2]"), Expr::Record(ref v) if v.len() == 2));
-    assert!(matches!(e("[a : S, b : T]"), Expr::RecordSet(_)));
-    assert!(matches!(e("[x \\in S |-> x + 1]"), Expr::FnCons { .. }));
-    assert!(matches!(e("[S -> T]"), Expr::FnSet { .. }));
-    assert!(matches!(e("[Next]_vars"), Expr::BoxAction { .. }));
-    assert!(matches!(e("<<Next>>_<<x, y>>"), Expr::AngleAction { .. }));
+    assert!(matches!(e("[a |-> 1, b |-> 2]").kind, ExprKind::Record(ref v) if v.len() == 2));
+    assert!(matches!(e("[a : S, b : T]").kind, ExprKind::RecordSet(_)));
+    assert!(matches!(e("[x \\in S |-> x + 1]").kind, ExprKind::FnCons { .. }));
+    assert!(matches!(e("[S -> T]").kind, ExprKind::FnSet { .. }));
+    assert!(matches!(e("[Next]_vars").kind, ExprKind::BoxAction { .. }));
+    assert!(matches!(e("<<Next>>_<<x, y>>").kind, ExprKind::AngleAction { .. }));
     assert_eq!(show("[f EXCEPT ![1] = 2, !.a[3, 4] = @ + 1]"), "[f EXCEPT ![1] = 2, !.a[3, 4] = @ + 1]");
     assert_eq!(show("f[x][y].z"), "f[x][y].z");
     assert_eq!(show("<<1, 2>>"), "<<1, 2>>");
     assert_eq!(show("<<>>"), "<<>>");
-    assert!(matches!(e("[x \\in S]_v"), Expr::BoxAction { .. }));
+    assert!(matches!(e("[x \\in S]_v").kind, ExprKind::BoxAction { .. }));
 }
 
 #[test]
 fn control_and_temporal() {
-    assert!(matches!(e("CASE x = 1 -> 2 [] x = 2 -> 3 [] OTHER -> 4"), Expr::Case { ref arms } if arms.len() == 3));
-    assert!(matches!(e("LET a == 1 b(x) == x IN a + b(2)"), Expr::Let { ref defs, .. } if defs.len() == 2));
+    assert!(matches!(e("CASE x = 1 -> 2 [] x = 2 -> 3 [] OTHER -> 4").kind, ExprKind::Case { ref arms } if arms.len() == 3));
+    assert!(matches!(e("LET a == 1 b(x) == x IN a + b(2)").kind, ExprKind::Let { ref defs, .. } if defs.len() == 2));
     assert_eq!(show("WF_vars(Next) /\\ SF_<<a, b>>(A)"), "WF_vars(Next) /\\ SF_<<a, b>>(A)");
     assert_eq!(show("[](P => <>Q)"), "[](P => <>Q)");
     assert_eq!(show("A!B(1)!C"), "A!B(1)!C");
@@ -154,7 +154,7 @@ fn error_positions() {
 #[test]
 fn submodules() {
     let m = parse_module("---- MODULE A ----\n---- MODULE B ----\nX == 1\n====\nY == 2\n====").unwrap();
-    assert!(matches!(&m.units[0], Unit::Module(b) if b.name == "B"));
+    assert!(matches!(&m.units[0].kind, UnitKind::Module(b) if b.name == "B"));
     assert_eq!(m.units.len(), 2);
 }
 
@@ -348,4 +348,114 @@ fn unicode_operators_depend_on_dialect() {
         assert!(parse_expression(ok).is_ok(), "{ok}");
         assert!(parse_expression_with(ok, Dialect::Sany2024).is_err(), "{ok} (2.19)");
     }
+}
+
+#[test]
+fn junction_lists_use_eight_column_tab_stops() {
+    let items = |body: &str| {
+        let m = parse_module(&format!("---- MODULE M ----\nA ==\n{body}\n====")).unwrap();
+        let UnitKind::OpDef { def, .. } = &m.units[0].kind else { panic!() };
+        let ExprKind::Junction { items, .. } = &def.body.kind else { panic!("{:?}", def.body) };
+        items.len()
+    };
+    // a tab and eight spaces are the same indentation
+    assert_eq!(items("\t/\\ TRUE\n        /\\ TRUE"), 2);
+    assert_eq!(items("  \t/\\ TRUE\n\t/\\ TRUE"), 2);
+    // the continuation is one character in, but to the right of the bullet
+    assert_eq!(items("    /\\ 1 =\n\t1\n    /\\ TRUE"), 2);
+    // spans still count characters
+    let m = parse_module("---- MODULE M ----\n\tA == 1\n====").unwrap();
+    assert_eq!(m.units[0].span.start.col, 2);
+}
+
+#[test]
+fn operators_as_instance_substitutions() {
+    let value = |text: &str| {
+        let m = parse_module(&format!("---- MODULE M ----\nINSTANCE I WITH F <- {text}\n====")).unwrap();
+        let UnitKind::Instance { inst, .. } = &m.units[0].kind else { panic!() };
+        (inst.subs[0].1.to_string(), m.units.len())
+    };
+    assert_eq!(value("[]"), ("[]".into(), 1));
+    assert_eq!(value("UNCHANGED\nTHEOREM TRUE"), ("UNCHANGED".into(), 2));
+    assert_eq!(value("SUBSET\nx(a) == 1"), ("SUBSET".into(), 2));
+    assert_eq!(value("-\nx == 1"), ("-".into(), 2));
+    assert_eq!(value("SUBSET S").1, 1);
+    assert_eq!(value("SUBSET S").0, "SUBSET S");
+}
+
+/// A module with these units, which must survive printing and parsing again.
+fn units(body: &str) -> Vec<Unit> {
+    let parse = |src: &str| parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let m = parse(&format!("---- MODULE M ----\n{body}\n===="));
+    assert_eq!(parse(&m.to_string()), m);
+    m.units
+}
+
+fn rejects(body: &str) {
+    assert!(parse_module(&format!("---- MODULE M ----\n{body}\n====")).is_err(), "{body}");
+}
+
+#[test]
+fn quantifier_and_punctuation_synonyms() {
+    assert_eq!(e("\\forall x \\in S : \\exists y : x = y"), e("\\A x \\in S : \\E y : x = y"));
+    assert_eq!(e("∀ x ∈ S : ∃ y : x = y"), e("\\A x \\in S : \\E y : x = y"));
+    assert_eq!(e("[x ∈ S ↦ ⟨x, 1⟩]"), e("[x \\in S |-> <<x, 1>>]"));
+    assert_eq!(e("⟨x' = 1⟩_⟨x, y⟩"), e("<<x' = 1>>_<<x, y>>"));
+    assert_eq!(units("A ≜ [S → T]\nI ≜ INSTANCE N WITH x ← 1"), units("A == [S -> T]\nI == INSTANCE N WITH x <- 1"));
+    assert_eq!(e("ℕ \\cup S").to_string(), "ℕ \\cup S");
+    assert!(parse_module_with("---- MODULE M ----\nA ≜ 1\n====", Dialect::Sany2024).is_err());
+}
+
+#[test]
+fn operators_applied_like_names() {
+    assert_eq!(show("+(4, 6)"), "+(4, 6)");
+    assert_eq!(show("1 * -.(4)"), "1 * -.(4)");
+    assert_eq!(show("I!+(1, 2) = I!-.(3)"), "I!+(1, 2) = I!-.(3)");
+    assert_eq!(show("Op!+(1, 2)!<<!lab(3)!(4)!@"), "Op!+(1, 2)!<<!lab(3)!(4)!@");
+    assert_eq!(show("- -.(4)"), "- -.(4)");
+    fails("-(4, 6)");
+    fails("F!1(2)"); // a position takes no arguments
+    fails("F!1.2");
+    fails("F(\\X)");
+    fails("lab(+) :: 1");
+}
+
+#[test]
+fn keywords_as_field_names() {
+    assert_eq!(show("r.THEN.SF_"), "r.THEN.SF_");
+    assert_eq!(show("[r EXCEPT !.NEW = 0]"), "[r EXCEPT !.NEW = 0]");
+    assert_eq!(show("[THEN |-> 1, a |-> 2]"), "[THEN |-> 1, a |-> 2]");
+    // like SANY, only in these places
+    fails("[a |-> 1, THEN |-> 2]");
+    fails("[THEN : S]");
+}
+
+#[test]
+fn step_numbers_with_selectors() {
+    units("THEOREM TRUE\n<1>1 TRUE\n<1>2 ASSUME <1>1!1!(x) PROVE <1>1!2 + 1\n<1>3 QED BY <1>1!2, <1>2!1!<< /\\ TRUE, <1>1");
+}
+
+#[test]
+fn definitions_without_define() {
+    let u = units("THEOREM TRUE\n<1> A == 1\n  f[x \\in S] == x\n  a \\prec b == a\n<1> QED");
+    let UnitKind::Theorem { proof: Some(Proof::Steps(steps)), .. } = &u[0].kind else { panic!() };
+    assert!(matches!(&steps[0].kind, StepKind::Define(defs) if defs.len() == 3));
+}
+
+#[test]
+fn modules_in_by_and_use() {
+    let u = units("USE MODULE N, TRUE DEF MODULE K, A\nTHEOREM TRUE BY MODULE N DEFS MODULE K");
+    let UnitKind::Use { clause, .. } = &u[0].kind else { panic!() };
+    let names = |v: &[Name]| v.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    assert_eq!((names(&clause.fact_modules), names(&clause.def_modules)), (vec!["N".to_string()], vec!["K".to_string()]));
+    assert_eq!((clause.facts.len(), names(&clause.defs)), (1, vec!["A".to_string()]));
+    rejects("USE MODULE NEW");
+}
+
+#[test]
+fn operators_declared_in_assume() {
+    units("THEOREM ASSUME NEW STATE _+_, ACTION -._, NEW _^#, NEW F(_, _), NEW x \\in S, VARIABLE v PROVE TRUE");
+    rejects("THEOREM ASSUME NEW F(_) \\in S PROVE TRUE");
+    rejects("THEOREM ASSUME NEW STATE x \\in S PROVE TRUE");
+    rejects("THEOREM ASSUME VARIABLE F(_) PROVE TRUE");
 }

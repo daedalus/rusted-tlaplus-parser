@@ -89,6 +89,26 @@ impl Parser {
             self.pos += 1;
         }
     }
+    /// Position of the first character of the current token.
+    fn start(&self) -> Pos {
+        self.cur().span.start
+    }
+    /// From `start` to the end of the last consumed token.
+    fn span_from(&self, start: Pos) -> Span {
+        Span { start, end: self.toks[self.pos.saturating_sub(1)].span.end }
+    }
+    /// Runs `f` and attaches the source range of the tokens it consumed.
+    fn spanned(&mut self, f: impl FnOnce(&mut Self) -> PResult<ExprKind>) -> PResult<Expr> {
+        let start = self.start();
+        let kind = f(self)?;
+        Ok(Expr { kind, span: self.span_from(start) })
+    }
+    /// Consumes the current token, whose spelling is `text`, as a name.
+    fn name_here(&mut self, text: String) -> Name {
+        let span = self.cur().span;
+        self.advance();
+        Name { text, span }
+    }
     fn is_sym(&self, s: &str) -> bool {
         matches!(self.tok(), Tok::Sym(x) if x == s)
     }
@@ -102,7 +122,15 @@ impl Parser {
         matches!(self.tok_at(n), Tok::Ident(_))
     }
     fn is_field_at(&self, n: usize) -> bool {
-        matches!(self.tok_at(n), Tok::Ident(_))
+        matches!(self.tok_at(n), Tok::Ident(_) | Tok::Kw(_)) || self.is_sym_at(n, "_")
+    }
+    /// A field or module name, which may be a keyword: `r.THEN`, `[r EXCEPT !.NEW = 0]`.
+    fn field_name(&mut self) -> PResult<Name> {
+        match self.tok().clone() {
+            Tok::Kw(k) => Ok(self.name_here(k.to_string())),
+            Tok::Sym(s) if s == "_" => Ok(self.name_here(s)),
+            _ => self.expect_ident(),
+        }
     }
     /// Subscript after `]_` / `>>_`: any primary except a number or string literal.
     fn parse_subscript_primary(&mut self) -> PResult<Expr> {
@@ -114,9 +142,12 @@ impl Parser {
     /// Name following `!` in an instance-qualified reference: `A!B`, `A!1`, `A!+`, `A!:`.
     fn is_qual_name_at(&self, n: usize) -> bool {
         match self.tok_at(n) {
-            Tok::Ident(_) | Tok::Number(_) => true,
+            Tok::Ident(_) => true,
+            Tok::Number(n) => !n.contains('.'),
+            Tok::Kw(k) => ops::prefix(k).is_some(),
             Tok::Sym(s) => {
                 matches!(s.as_str(), ":" | "<<" | ">>" | "@" | "(")
+                    || s == "-."
                     || ops::infix(s).is_some()
                     || ops::prefix(s).is_some()
                     || ops::postfix(s).is_some()
@@ -124,18 +155,16 @@ impl Parser {
             _ => false,
         }
     }
-    fn take_name(&mut self) -> PResult<String> {
+    fn take_name(&mut self) -> PResult<Name> {
         match self.tok().clone() {
-            Tok::Ident(n) | Tok::Number(n) | Tok::Sym(n) => {
-                self.advance();
-                Ok(n)
-            }
+            Tok::Ident(n) | Tok::Number(n) | Tok::Sym(n) => Ok(self.name_here(n)),
+            Tok::Kw(k) => Ok(self.name_here(k.to_string())),
             _ => self.expected("a name"),
         }
     }
     fn error_here(&self, message: String) -> ParseError {
         let t = self.cur();
-        ParseError { message, line: t.line, col: t.col + 1 }
+        ParseError { message, line: t.span.start.line, col: t.span.start.col }
     }
     fn expected<T>(&self, what: &str) -> PResult<T> {
         Err(self.error_here(match self.tok() {
@@ -159,17 +188,16 @@ impl Parser {
             self.expected(&format!("`{k}`"))
         }
     }
-    fn expect_ident(&mut self) -> PResult<String> {
+    fn expect_ident(&mut self) -> PResult<Name> {
         if let Tok::Ident(n) = self.tok().clone() {
-            self.advance();
-            Ok(n)
+            Ok(self.name_here(n))
         } else {
             self.expected("an identifier")
         }
     }
     /// True when the current token lies at or left of the innermost bullet column.
     fn at_boundary(&self) -> bool {
-        matches!(self.jstack.last(), Some(&c) if self.cur().col <= c)
+        matches!(self.jstack.last(), Some(&c) if self.cur().layout_col <= c)
     }
     fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> PResult<T>) -> Option<T> {
         let (pos, jl) = (self.pos, self.jstack.len());
@@ -202,6 +230,7 @@ impl Parser {
     }
 
     fn parse_bp(&mut self, ctx: Option<&Ctx>) -> PResult<Expr> {
+        let start = self.start();
         let mut left = self.parse_operand(ctx)?;
         loop {
             if self.at_boundary() || self.at_step_header() {
@@ -218,17 +247,18 @@ impl Parser {
                 }
                 self.advance();
                 let body = self.parse_bp(None)?;
-                let changes = match (&body, ctx, self.last_op) {
-                    (Expr::Infix { op, .. }, Some(c), Some(l)) if ops::infix(op).map_or(true, |i| i.canon != "\\X") => {
+                let changes = match (&body.kind, ctx, self.last_op) {
+                    (ExprKind::Infix { op, .. }, Some(c), Some(l)) if ops::infix(op).map_or(true, |i| i.canon != "\\X") => {
                         !(c.hi < l.lo)
                     }
-                    (Expr::Postfix { .. }, Some(c), Some(l)) => !(c.hi < l.lo),
+                    (ExprKind::Postfix { .. }, Some(c), Some(l)) => !(c.hi < l.lo),
                     _ => false,
                 };
                 if changes {
                     return Err(self.error_here("removing the label would change how the expression parses".into()));
                 }
-                left = Expr::Label { label: Box::new(left), body: Box::new(body) };
+                let kind = ExprKind::Label { label: Box::new(left), body: Box::new(body) };
+                left = Expr { kind, span: self.span_from(start) };
                 continue;
             }
             if let Some(info) = ops::postfix(&lex) {
@@ -236,7 +266,8 @@ impl Parser {
                     Cmp::Consume => {
                         self.last_op = Some(info);
                         self.advance();
-                        left = Expr::Postfix { op: lex, arg: Box::new(left) };
+                        let kind = ExprKind::Postfix { op: lex, arg: Box::new(left) };
+                        left = Expr { kind, span: self.span_from(start) };
                         // `x'[i]` and `x'.f`: application / selection bind tighter than `'`
                         left = self.parse_postfix_tail(left)?;
                         continue;
@@ -256,7 +287,8 @@ impl Parser {
                             left_assoc: if info.assoc { Some(info.canon) } else { None },
                         };
                         let right = self.parse_bp(Some(&c))?;
-                        left = Expr::Infix { op: lex, lhs: Box::new(left), rhs: Box::new(right) };
+                        let kind = ExprKind::Infix { op: lex, lhs: Box::new(left), rhs: Box::new(right) };
+                        left = Expr { kind, span: self.span_from(start) };
                         continue;
                     }
                     Cmp::Stop => break,
@@ -268,6 +300,7 @@ impl Parser {
     }
 
     fn parse_operand(&mut self, ctx: Option<&Ctx>) -> PResult<Expr> {
+        let start = self.start();
         // Inside a junction-list item every token must lie right of the bullet column.
         if self.at_boundary() && !matches!(self.tok(), Tok::Eof) {
             return Err(self.error_here("expected an expression to the right of the junction bullet".into()));
@@ -293,19 +326,21 @@ impl Parser {
                 self.advance();
                 let c = Ctx { name: lex.clone(), lo: info.lo, hi: info.hi, left_assoc: None };
                 let arg = self.parse_bp(Some(&c))?;
-                return Ok(Expr::Prefix { op: lex, arg: Box::new(arg) });
+                let kind = ExprKind::Prefix { op: lex, arg: Box::new(arg) };
+                return Ok(Expr { kind, span: self.span_from(start) });
             }
         }
         self.parse_primary()
     }
 
     fn parse_primary(&mut self) -> PResult<Expr> {
-        let e = self.parse_atom()?;
+        let e = self.spanned(Self::parse_atom)?;
         self.parse_postfix_tail(e)
     }
 
     /// `e[args]` (function application) and `e.field`, repeatedly.
     fn parse_postfix_tail(&mut self, mut e: Expr) -> PResult<Expr> {
+        let start = e.span.start;
         loop {
             if self.at_boundary() {
                 break;
@@ -319,11 +354,13 @@ impl Parser {
                 }
                 self.expect_sym("]")?;
                 self.last_op = Some(ops::OpInfo { canon: "[", lo: 16, hi: 16, assoc: true });
-                e = Expr::FnApply { f: Box::new(e), args };
+                let kind = ExprKind::FnApply { f: Box::new(e), args };
+                e = Expr { kind, span: self.span_from(start) };
             } else if self.is_sym(".") && self.is_field_at(1) {
                 self.advance();
-                let name = self.take_name()?;
-                e = Expr::Field { base: Box::new(e), name };
+                let name = self.field_name()?.text;
+                let kind = ExprKind::Field { base: Box::new(e), name };
+                e = Expr { kind, span: self.span_from(start) };
             } else {
                 break;
             }
@@ -331,7 +368,7 @@ impl Parser {
         Ok(e)
     }
 
-    fn parse_atom(&mut self) -> PResult<Expr> {
+    fn parse_atom(&mut self) -> PResult<ExprKind> {
         let t = self.tok().clone();
         match t {
             Tok::Number(n) => {
@@ -343,15 +380,15 @@ impl Parser {
                         if digits(&m) {
                             self.advance();
                             self.advance();
-                            return Ok(Expr::Number(format!("{n}.{m}")));
+                            return Ok(ExprKind::Number(format!("{n}.{m}")));
                         }
                     }
                 }
-                Ok(Expr::Number(n))
+                Ok(ExprKind::Number(n))
             }
             Tok::Str(s) => {
                 self.advance();
-                Ok(Expr::Str(s))
+                Ok(ExprKind::Str(s))
             }
             Tok::Ident(_) => self.parse_name_ref(true),
             Tok::Kw(k) => match k {
@@ -367,27 +404,26 @@ impl Parser {
                     self.advance();
                     let e = self.parse_expr()?;
                     self.expect_sym(")")?;
-                    Ok(Expr::Paren(Box::new(e)))
+                    Ok(ExprKind::Paren(Box::new(e)))
                 }
                 "<<" => self.parse_tuple_or_angle(),
                 "{" => self.parse_set(),
                 "[" => self.parse_bracket(),
                 "@" => {
                     self.advance();
-                    Ok(Expr::At)
+                    Ok(ExprKind::At)
                 }
-                "<" if self.at_step_header() => self.parse_step_ref(),
+                "<" if self.at_step_header() => self.parse_name_ref(true),
                 "\\A" | "\\E" | "\\AA" | "\\EE" => self.parse_quant(&s),
                 _ if ops::infix(&s).map_or(false, |i| i.canon == "/\\" || i.canon == "\\/") => {
                     self.parse_junction()
                 }
-                // SANY accepts an infix/postfix operator symbol (or `-.`) as an operand
-                // (an operator used as a value, e.g. `Op == +`); prefix operators need an argument.
+                // SANY treats an infix/postfix operator symbol (or `-.`) in operand position as a
+                // name: `Op == +`, `+(1, 2)`. Prefix operators need an argument.
                 _ if (ops::infix(&s).is_some() || ops::postfix(&s).is_some()) && ops::prefix(&s).is_none()
                     || s == "-." =>
                 {
-                    self.advance();
-                    Ok(Expr::Ident(s))
+                    self.parse_name_ref(true)
                 }
                 _ => self.expected("an expression"),
             },
@@ -396,7 +432,7 @@ impl Parser {
     }
 
     /// Operator argument: an expression or `LAMBDA a, b : body` (only allowed here).
-    fn parse_lambda(&mut self) -> PResult<Expr> {
+    fn parse_lambda(&mut self) -> PResult<ExprKind> {
         self.expect_kw("LAMBDA")?;
         let mut params = vec![self.expect_ident()?];
         while self.is_sym(",") {
@@ -405,7 +441,7 @@ impl Parser {
         }
         self.expect_sym(":")?;
         let body = self.parse_expr()?;
-        Ok(Expr::Lambda { params, body: Box::new(body) })
+        Ok(ExprKind::Lambda { params, body: Box::new(body) })
     }
 
     fn parse_arg(&mut self) -> PResult<Expr> {
@@ -418,14 +454,25 @@ impl Parser {
         if let Some(s) = sym {
             let is_op = ops::infix(&s).is_some() || ops::prefix(&s).is_some() || ops::postfix(&s).is_some();
             if is_op && (self.is_sym_at(1, ",") || self.is_sym_at(1, ")")) {
-                self.advance();
-                return Ok(Expr::Ident(s));
+                self.reject_product(&s)?;
+                return self.spanned(|p| {
+                    p.advance();
+                    Ok(ExprKind::Ident(s))
+                });
             }
         }
         if !self.is_kw("LAMBDA") {
             return self.parse_expr();
         }
-        self.parse_lambda()
+        self.spanned(Self::parse_lambda)
+    }
+
+    /// `A \X B \X C` is not made of binary operators, so `\X` cannot be passed as one.
+    fn reject_product(&self, op: &str) -> PResult<()> {
+        if ops::infix(op).is_some_and(|i| i.canon == "\\X") {
+            return Err(self.error_here(format!("`{op}` cannot be used as an operator argument")));
+        }
+        Ok(())
     }
 
     fn parse_args(&mut self) -> PResult<Vec<Expr>> {
@@ -439,19 +486,25 @@ impl Parser {
         Ok(v)
     }
 
-    fn parse_name_ref(&mut self, allow_args: bool) -> PResult<Expr> {
+    fn parse_name_ref(&mut self, allow_args: bool) -> PResult<ExprKind> {
         let mut segs: Vec<Segment> = Vec::new();
         loop {
             // `A!(x, y)`: an argument list on its own is a segment with an empty name
             let args_only = !segs.is_empty() && self.is_sym("(");
+            // `F!1`, `F!<<`: a position takes no arguments
+            let position = matches!(self.tok(), Tok::Number(_)) || [":", "<<", ">>", "@"].iter().any(|t| self.is_sym(t));
             let name = if args_only {
-                String::new()
-            } else if segs.is_empty() {
-                self.expect_ident()?
-            } else {
+                Name { text: String::new(), span: Span { start: self.start(), end: self.start() } }
+            } else if !segs.is_empty() {
                 self.take_name()?
+            } else if self.at_step_header() {
+                self.parse_step_ref()?
+            } else if matches!(self.tok(), Tok::Sym(_)) {
+                self.take_name()?
+            } else {
+                self.expect_ident()?
             };
-            let args = if (args_only || allow_args) && self.is_sym("(") && !self.at_boundary() {
+            let args = if (args_only || allow_args && !position) && self.is_sym("(") && !self.at_boundary() {
                 Some(self.parse_args()?)
             } else {
                 None
@@ -466,30 +519,32 @@ impl Parser {
         if segs.len() == 1 {
             let s = segs.pop().unwrap();
             Ok(match s.args {
-                None => Expr::Ident(s.name),
-                Some(args) => Expr::Apply { name: s.name, args },
+                None => ExprKind::Ident(s.name.text),
+                Some(args) => ExprKind::Apply { name: s.name.text, args },
             })
         } else {
-            Ok(Expr::Qualified(segs))
+            Ok(ExprKind::Qualified(segs))
         }
     }
 
     fn is_label(e: &Expr) -> bool {
-        match e {
-            Expr::Ident(_) => true,
-            Expr::Apply { args, .. } => args.iter().all(|a| matches!(a, Expr::Ident(_))),
+        match &e.kind {
+            ExprKind::Ident(_) => true,
+            ExprKind::Apply { args, .. } => args.iter().all(|a| {
+                matches!(&a.kind, ExprKind::Ident(s) if ops::infix(s).or(ops::prefix(s)).or(ops::postfix(s)).is_none())
+            }),
             _ => false,
         }
     }
 
-    fn parse_junction(&mut self) -> PResult<Expr> {
+    fn parse_junction(&mut self) -> PResult<ExprKind> {
         let first = self.cur().clone();
         let canon = match &first.tok {
             Tok::Sym(s) => ops::infix(s).unwrap().canon,
             _ => unreachable!(),
         };
         let kind = if canon == "/\\" { Junction::And } else { Junction::Or };
-        let col = first.col;
+        let col = first.layout_col;
         let mut items = Vec::new();
         loop {
             self.advance(); // the bullet
@@ -498,20 +553,20 @@ impl Parser {
             self.jstack.pop();
             items.push(item?);
             let t = self.cur();
-            let same = t.col == col
+            let same = t.layout_col == col
                 && matches!(&t.tok, Tok::Sym(s) if ops::infix(s).map(|i| i.canon) == Some(canon));
             if !same {
                 break;
             }
         }
-        Ok(Expr::Junction { kind, items })
+        Ok(ExprKind::Junction { kind, items })
     }
 
-    fn parse_tuple_or_angle(&mut self) -> PResult<Expr> {
+    fn parse_tuple_or_angle(&mut self) -> PResult<ExprKind> {
         self.expect_sym("<<")?;
         if self.is_sym(">>") {
             self.advance();
-            return Ok(Expr::Tuple(vec![]));
+            return Ok(ExprKind::Tuple(vec![]));
         }
         let mut items = vec![self.parse_expr()?];
         while self.is_sym(",") {
@@ -520,11 +575,11 @@ impl Parser {
         }
         if self.is_sym(">>") {
             self.advance();
-            Ok(Expr::Tuple(items))
+            Ok(ExprKind::Tuple(items))
         } else if self.is_sym(">>_") {
             self.advance();
             let sub = self.parse_subscript_primary()?;
-            Ok(Expr::AngleAction { actions: items, sub: Box::new(sub) })
+            Ok(ExprKind::AngleAction { actions: items, sub: Box::new(sub) })
         } else {
             self.expected("`,` or `>>`")
         }
@@ -571,11 +626,11 @@ impl Parser {
         Ok(out)
     }
 
-    fn parse_set(&mut self) -> PResult<Expr> {
+    fn parse_set(&mut self) -> PResult<ExprKind> {
         self.expect_sym("{")?;
         if self.is_sym("}") {
             self.advance();
-            return Ok(Expr::SetEnum(vec![]));
+            return Ok(ExprKind::SetEnum(vec![]));
         }
         let head = self.attempt(|p| {
             let name = p.parse_bound_name()?;
@@ -587,14 +642,14 @@ impl Parser {
         if let Some((name, domain)) = head {
             let pred = self.parse_expr()?;
             self.expect_sym("}")?;
-            return Ok(Expr::SetFilter { name, domain: Box::new(domain), pred: Box::new(pred) });
+            return Ok(ExprKind::SetFilter { name, domain: Box::new(domain), pred: Box::new(pred) });
         }
         let first = self.parse_expr()?;
         if self.is_sym(":") {
             self.advance();
             let bounds = self.parse_qbounds(true)?;
             self.expect_sym("}")?;
-            return Ok(Expr::SetMap { expr: Box::new(first), bounds });
+            return Ok(ExprKind::SetMap { expr: Box::new(first), bounds });
         }
         let mut items = vec![first];
         while self.is_sym(",") {
@@ -602,15 +657,16 @@ impl Parser {
             items.push(self.parse_expr()?);
         }
         self.expect_sym("}")?;
-        Ok(Expr::SetEnum(items))
+        Ok(ExprKind::SetEnum(items))
     }
 
     fn parse_fields(&mut self, sep: &str) -> PResult<Vec<(String, Expr)>> {
         let mut v = Vec::new();
         loop {
-            let n = self.expect_ident()?;
+            // Like SANY: only the first field of a record constructor may be a keyword.
+            let n = if v.is_empty() { self.field_name()? } else { self.expect_ident()? };
             self.expect_sym(sep)?;
-            v.push((n, self.parse_expr()?));
+            v.push((n.text, self.parse_expr()?));
             if self.is_sym(",") {
                 self.advance();
             } else {
@@ -621,13 +677,13 @@ impl Parser {
         Ok(v)
     }
 
-    fn parse_bracket(&mut self) -> PResult<Expr> {
+    fn parse_bracket(&mut self) -> PResult<ExprKind> {
         self.expect_sym("[")?;
-        if self.is_ident_at(0) && self.is_sym_at(1, "|->") {
-            return Ok(Expr::Record(self.parse_fields("|->")?));
+        if self.is_field_at(0) && self.is_sym_at(1, "|->") {
+            return Ok(ExprKind::Record(self.parse_fields("|->")?));
         }
         if self.is_ident_at(0) && self.is_sym_at(1, ":") {
-            return Ok(Expr::RecordSet(self.parse_fields(":")?));
+            return Ok(ExprKind::RecordSet(self.parse_fields(":")?));
         }
         let head = self.attempt(|p| {
             let b = p.parse_qbounds(true)?;
@@ -637,30 +693,30 @@ impl Parser {
         if let Some(bounds) = head {
             let body = self.parse_expr()?;
             self.expect_sym("]")?;
-            return Ok(Expr::FnCons { bounds, body: Box::new(body) });
+            return Ok(ExprKind::FnCons { bounds, body: Box::new(body) });
         }
         let e = self.parse_expr()?;
         if self.is_sym("->") {
             self.advance();
             let range = self.parse_expr()?;
             self.expect_sym("]")?;
-            Ok(Expr::FnSet { dom: Box::new(e), range: Box::new(range) })
+            Ok(ExprKind::FnSet { dom: Box::new(e), range: Box::new(range) })
         } else if self.is_kw("EXCEPT") {
             self.advance();
             self.parse_except(e)
         } else if self.is_sym("]_") {
             self.advance();
             let sub = self.parse_subscript_primary()?;
-            Ok(Expr::BoxAction { action: Box::new(e), sub: Box::new(sub) })
+            Ok(ExprKind::BoxAction { action: Box::new(e), sub: Box::new(sub) })
         } else if self.is_sym("]") {
             self.advance();
-            Ok(Expr::Bracket(Box::new(e)))
+            Ok(ExprKind::Bracket(Box::new(e)))
         } else {
             self.expected("`->`, `EXCEPT`, `]` or `]_`")
         }
     }
 
-    fn parse_except(&mut self, base: Expr) -> PResult<Expr> {
+    fn parse_except(&mut self, base: Expr) -> PResult<ExprKind> {
         let mut updates = Vec::new();
         loop {
             self.expect_sym("!")?;
@@ -668,7 +724,7 @@ impl Parser {
             loop {
                 if self.is_sym(".") {
                     self.advance();
-                    path.push(PathElem::Field(self.expect_ident()?));
+                    path.push(PathElem::Field(self.field_name()?.text));
                 } else if self.is_sym("[") {
                     self.advance();
                     let mut a = vec![self.parse_expr()?];
@@ -694,10 +750,10 @@ impl Parser {
             }
         }
         self.expect_sym("]")?;
-        Ok(Expr::Except { base: Box::new(base), updates })
+        Ok(ExprKind::Except { base: Box::new(base), updates })
     }
 
-    fn parse_quant(&mut self, sym: &str) -> PResult<Expr> {
+    fn parse_quant(&mut self, sym: &str) -> PResult<ExprKind> {
         self.advance();
         let q = match sym {
             "\\A" => Quant::Forall,
@@ -715,10 +771,10 @@ impl Parser {
         }
         self.expect_sym(":")?;
         let body = self.parse_expr()?;
-        Ok(Expr::Quant { q, bounds, body: Box::new(body) })
+        Ok(ExprKind::Quant { q, bounds, body: Box::new(body) })
     }
 
-    fn parse_choose(&mut self) -> PResult<Expr> {
+    fn parse_choose(&mut self) -> PResult<ExprKind> {
         self.expect_kw("CHOOSE")?;
         let name = self.parse_bound_name()?;
         let domain = if self.is_sym("\\in") {
@@ -729,25 +785,26 @@ impl Parser {
         };
         self.expect_sym(":")?;
         let body = self.parse_expr()?;
-        Ok(Expr::Choose { name, domain, body: Box::new(body) })
+        Ok(ExprKind::Choose { name, domain, body: Box::new(body) })
     }
 
-    fn parse_fair(&mut self) -> PResult<Expr> {
+    fn parse_fair(&mut self) -> PResult<ExprKind> {
         let kind = if self.is_kw("WF_") { Fair::Weak } else { Fair::Strong };
         self.advance();
         let (sub, action) = if matches!(self.tok(), Tok::Ident(_)) {
-            let base = self.parse_name_ref(false)?;
+            let base = self.spanned(|p| p.parse_name_ref(false))?;
             let args = self.parse_args()?;
             if self.is_sym("(") && !self.at_boundary() {
                 // WF_f(x)(A): the subscript is an application
-                let sub = match base {
-                    Expr::Ident(name) => Expr::Apply { name, args },
-                    Expr::Qualified(mut segs) => {
+                let kind = match base.kind {
+                    ExprKind::Ident(name) => ExprKind::Apply { name, args },
+                    ExprKind::Qualified(mut segs) => {
                         segs.last_mut().unwrap().args = Some(args);
-                        Expr::Qualified(segs)
+                        ExprKind::Qualified(segs)
                     }
                     other => other,
                 };
+                let sub = Expr { kind, span: self.span_from(base.span.start) };
                 self.advance();
                 let a = self.parse_expr()?;
                 self.expect_sym(")")?;
@@ -759,12 +816,14 @@ impl Parser {
             }
         } else {
             let sub = if self.is_sym("<<") {
-                self.parse_tuple_or_angle()?
+                self.spanned(Self::parse_tuple_or_angle)?
             } else if self.is_sym("(") {
-                self.advance();
-                let e = self.parse_expr()?;
-                self.expect_sym(")")?;
-                Expr::Paren(Box::new(e))
+                self.spanned(|p| {
+                    p.advance();
+                    let e = p.parse_expr()?;
+                    p.expect_sym(")")?;
+                    Ok(ExprKind::Paren(Box::new(e)))
+                })?
             } else {
                 return self.expected("a subscript (identifier, tuple, or parenthesised expression)");
             };
@@ -773,20 +832,20 @@ impl Parser {
             self.expect_sym(")")?;
             (sub, a)
         };
-        Ok(Expr::FairCond { kind, sub: Box::new(sub), action: Box::new(action) })
+        Ok(ExprKind::FairCond { kind, sub: Box::new(sub), action: Box::new(action) })
     }
 
-    fn parse_if(&mut self) -> PResult<Expr> {
+    fn parse_if(&mut self) -> PResult<ExprKind> {
         self.expect_kw("IF")?;
         let cond = self.parse_expr()?;
         self.expect_kw("THEN")?;
         let t = self.parse_expr()?;
         self.expect_kw("ELSE")?;
         let e = self.parse_expr()?;
-        Ok(Expr::If { cond: Box::new(cond), then_branch: Box::new(t), else_branch: Box::new(e) })
+        Ok(ExprKind::If { cond: Box::new(cond), then_branch: Box::new(t), else_branch: Box::new(e) })
     }
 
-    fn parse_case(&mut self) -> PResult<Expr> {
+    fn parse_case(&mut self) -> PResult<ExprKind> {
         self.expect_kw("CASE")?;
         let mut arms = Vec::new();
         loop {
@@ -808,32 +867,45 @@ impl Parser {
                 break;
             }
         }
-        Ok(Expr::Case { arms })
+        Ok(ExprKind::Case { arms })
     }
 
-    fn parse_let(&mut self) -> PResult<Expr> {
+    fn parse_let(&mut self) -> PResult<ExprKind> {
         self.expect_kw("LET")?;
         let mut defs = Vec::new();
         while !self.is_kw("IN") {
-            if self.is_kw("RECURSIVE") {
-                self.advance();
-                defs.push(Unit::Recursive(self.parse_decl_list()?));
-            } else if self.is_kw("LOCAL") {
-                self.advance();
-                defs.push(self.parse_definition(true)?);
-            } else {
-                defs.push(self.parse_definition(false)?);
-            }
+            defs.push(self.parse_nested_def()?);
         }
         if defs.is_empty() {
             return self.expected("a definition");
         }
         self.expect_kw("IN")?;
         let body = self.parse_expr()?;
-        Ok(Expr::Let { defs, body: Box::new(body) })
+        Ok(ExprKind::Let { defs, body: Box::new(body) })
     }
 
     // ---------- declarations & definitions ----------
+    fn unit(&mut self, f: impl FnOnce(&mut Self) -> PResult<UnitKind>) -> PResult<Unit> {
+        let start = self.start();
+        let kind = f(self)?;
+        Ok(Unit { kind, span: self.span_from(start) })
+    }
+
+    /// One item of a `LET` or `DEFINE` list.
+    fn parse_nested_def(&mut self) -> PResult<Unit> {
+        self.unit(|p| {
+            if p.is_kw("RECURSIVE") {
+                p.advance();
+                Ok(UnitKind::Recursive(p.parse_decl_list()?))
+            } else if p.is_kw("LOCAL") {
+                p.advance();
+                p.parse_definition(true)
+            } else {
+                p.parse_definition(false)
+            }
+        })
+    }
+
     fn parse_arity(&mut self) -> PResult<usize> {
         self.expect_sym("(")?;
         let mut n = 0;
@@ -850,14 +922,13 @@ impl Parser {
         Ok(n)
     }
 
-    fn plain(name: String) -> OpDecl {
+    fn plain(name: Name) -> OpDecl {
         OpDecl { name, arity: 0, fixity: Fixity::Plain }
     }
 
-    fn expect_op_symbol(&mut self) -> PResult<String> {
+    fn expect_op_symbol(&mut self) -> PResult<Name> {
         if let Tok::Sym(s) = self.tok().clone() {
-            self.advance();
-            Ok(s)
+            Ok(self.name_here(s))
         } else {
             self.expected("an operator symbol")
         }
@@ -884,9 +955,9 @@ impl Parser {
         }
         if let Some(op) = self.prefix_decl_lex() {
             if self.is_sym_at(1, "_") {
+                let name = self.name_here(op);
                 self.advance();
-                self.advance();
-                return Ok(OpDecl { name: op, arity: 1, fixity: Fixity::Prefix });
+                return Ok(OpDecl { name, arity: 1, fixity: Fixity::Prefix });
             }
         }
         let name = self.expect_ident()?;
@@ -925,20 +996,38 @@ impl Parser {
 
     fn parse_subst_rhs(&mut self) -> PResult<Expr> {
         if self.is_kw("LAMBDA") {
-            return self.parse_lambda();
+            return self.spanned(Self::parse_lambda);
         }
-        if let Tok::Sym(s) = self.tok().clone() {
-            let infix_only = ops::infix(&s).is_some() && ops::prefix(&s).is_none();
-            let ambiguous = ops::prefix(&s).is_some() && ops::infix(&s).is_some();
+        if self.at_step_header() {
+            return self.parse_expr(); // `c <- <1>2`, not the operator `<`
+        }
+        let op = match self.tok() {
+            Tok::Sym(s) => s.clone(),
+            Tok::Kw(k) => (*k).to_string(),
+            _ => return self.parse_expr(),
+        };
+        if ops::prefix(&op).is_some() {
             let next_ends = self.is_sym_at(1, ",")
-                || matches!(self.tok_at(1), Tok::End | Tok::Eof | Tok::Sep | Tok::Kw(_))
+                || matches!(self.tok_at(1), Tok::End | Tok::Eof | Tok::Sep)
                 || (self.is_ident_at(1) && self.is_sym_at(2, "=="));
-            if infix_only || (ambiguous && next_ends) {
-                self.advance();
-                return Ok(Expr::Ident(s));
+            if !next_ends {
+                // `F <- -1`, but not `F <- - LOCAL x == 1` or `F <- [] x(a) == 1`
+                let operand = self.attempt(|p| match p.parse_expr()? {
+                    _ if p.is_sym("==") => p.expected("an expression"),
+                    e => Ok(e),
+                });
+                if let Some(e) = operand {
+                    return Ok(e);
+                }
             }
+        } else if ops::infix(&op).is_none() {
+            return self.parse_expr();
         }
-        self.parse_expr()
+        self.reject_product(&op)?;
+        self.spanned(|p| {
+            p.advance();
+            Ok(ExprKind::Ident(op))
+        })
     }
 
     // ---------- proofs ----------
@@ -952,21 +1041,10 @@ impl Parser {
             && self.is_sym_at(2, ">")
     }
 
-    fn tok_end(&self, n: usize) -> (usize, usize) {
-        let t = &self.toks[(self.pos + n).min(self.toks.len() - 1)];
-        let len = match &t.tok {
-            Tok::Ident(s) | Tok::Number(s) | Tok::Sym(s) => s.chars().count(),
-            Tok::Kw(k) => k.len(),
-            _ => 1,
-        };
-        (t.line, t.col + len)
-    }
-
     fn adjacent(&self, n: usize) -> bool {
         // is token n+1 immediately after token n?
-        let (l, e) = self.tok_end(n);
-        let t = &self.toks[(self.pos + n + 1).min(self.toks.len() - 1)];
-        t.line == l && t.col == e
+        let span = |k: usize| self.toks[(self.pos + k).min(self.toks.len() - 1)].span;
+        span(n).end == span(n + 1).start
     }
 
     /// Shape of the step header at the cursor: (level, label token count, has dot).
@@ -996,7 +1074,7 @@ impl Parser {
         self.advance(); // >
         let mut label = None;
         if has_label {
-            label = Some(self.take_name()?);
+            label = Some(self.take_name()?.text);
         }
         if has_dot {
             self.advance();
@@ -1073,6 +1151,7 @@ impl Parser {
         if !self.is_kw("ASSUME") {
             return self.parse_expr();
         }
+        let start = self.start();
         self.advance();
         let mut assumes = vec![self.parse_assume_item()?];
         while self.is_sym(",") {
@@ -1081,84 +1160,93 @@ impl Parser {
         }
         self.expect_kw("PROVE")?;
         let goal = self.parse_expr()?;
-        Ok(Expr::AssumeProve { assumes, goal: Box::new(goal) })
+        Ok(Expr { kind: ExprKind::AssumeProve { assumes, goal: Box::new(goal) }, span: self.span_from(start) })
     }
 
     fn parse_assume_item(&mut self) -> PResult<Assume> {
-        if !self.is_kw("NEW") {
-            return Ok(Assume::Fact(self.parse_expr()?));
+        // An assumption may itself be an ASSUME/PROVE, optionally with a label.
+        if matches!(self.tok_at(2), Tok::Kw(k) if *k == "ASSUME") && self.is_sym_at(1, "::") {
+            let start = self.start();
+            let label = self.expect_ident()?;
+            self.advance();
+            let label = Box::new(Expr { span: label.span, kind: ExprKind::Ident(label.text) });
+            let body = Box::new(self.parse_assertion()?);
+            return Ok(Assume::Fact(Expr { kind: ExprKind::Label { label, body }, span: self.span_from(start) }));
         }
-        self.advance();
+        let is_kind = |t: &Tok| matches!(t, Tok::Kw("CONSTANT" | "VARIABLE" | "STATE" | "ACTION" | "TEMPORAL"));
+        if self.is_kw("NEW") {
+            self.advance();
+        } else if !is_kind(self.tok()) {
+            return Ok(Assume::Fact(self.parse_assertion()?));
+        }
         let kind = match self.tok() {
-            Tok::Kw(k) if matches!(*k, "CONSTANT" | "VARIABLE" | "STATE" | "ACTION" | "TEMPORAL") => {
+            t @ Tok::Kw(k) if is_kind(t) => {
                 let k = (*k).to_string();
                 self.advance();
                 Some(k)
             }
             _ => None,
         };
-        let name = self.expect_ident()?;
-        let arity = if self.is_sym("(") { self.parse_arity()? } else { 0 };
-        let domain = if self.is_sym("\\in") {
+        let decl = if kind.as_deref() == Some("VARIABLE") {
+            Self::plain(self.expect_ident()?)
+        } else {
+            self.parse_one_decl()?
+        };
+        let constant = matches!(kind.as_deref(), None | Some("CONSTANT"));
+        let domain = if constant && decl.arity == 0 && self.is_sym("\\in") {
             self.advance();
             Some(self.parse_expr()?)
         } else {
             None
         };
-        Ok(Assume::New { kind, decl: OpDecl { name, arity, fixity: Fixity::Plain }, domain })
+        Ok(Assume::New { kind, decl, domain })
     }
 
-    fn parse_def_name(&mut self) -> PResult<String> {
+    fn parse_def_name(&mut self) -> PResult<Name> {
+        // A step that makes definitions: `DEF <1>2`.
+        if self.at_step_header() {
+            return self.parse_step_ref();
+        }
         let mut name = match self.tok().clone() {
-            Tok::Ident(n) => {
-                self.advance();
-                n
-            }
+            Tok::Ident(n) => self.name_here(n),
             Tok::Sym(s) if ops::infix(&s).is_some() || ops::prefix(&s).is_some() || ops::postfix(&s).is_some() => {
-                self.advance();
-                s
+                self.name_here(s)
             }
             _ => return self.expected("a definition name"),
         };
         while self.is_sym("!") && self.is_qual_name_at(1) {
             self.advance();
-            name.push('!');
-            name.push_str(&self.take_name()?);
+            let part = self.take_name()?;
+            name.text.push('!');
+            name.text.push_str(&part);
+            name.span.end = part.span.end;
         }
         Ok(name)
     }
 
-    fn parse_fact(&mut self) -> PResult<Expr> {
-        if self.at_step_header() {
-            return self.parse_step_ref();
-        }
-        self.parse_expr()
-    }
-
     /// A step number used as an expression (`BY <1>2`, `x <=> <4>4`); only legal inside a proof.
-    fn parse_step_ref(&mut self) -> PResult<Expr> {
-        {
-            let (level, has_label, has_dot) = self.header_shape();
-            let d = self.proof_depth();
-            let level_known = d >= 0 && self.proof_stack[d as usize] >= 0;
-            if has_dot || !has_label && level != "*" {
-                return self.expected("a fact");
-            }
-            if !level_known && d <= 0 {
-                return Err(self.error_here("step number used outside a proof".into()));
-            }
-            if level == "+" {
-                return Err(self.error_here("`<+>` step number used in an expression".into()));
-            }
-            self.advance();
-            self.advance();
-            self.advance();
-            let mut text = format!("<{level}>");
-            if has_label {
-                text.push_str(&self.take_name()?);
-            }
-            Ok(Expr::Ident(text))
+    fn parse_step_ref(&mut self) -> PResult<Name> {
+        let start = self.start();
+        let (level, has_label, has_dot) = self.header_shape();
+        let d = self.proof_depth();
+        let level_known = d >= 0 && self.proof_stack[d as usize] >= 0;
+        if has_dot || !has_label && level != "*" {
+            return self.expected("a fact");
         }
+        if !level_known && d <= 0 {
+            return Err(self.error_here("step number used outside a proof".into()));
+        }
+        if level == "+" {
+            return Err(self.error_here("`<+>` step number used in an expression".into()));
+        }
+        self.advance();
+        self.advance();
+        self.advance();
+        let mut text = format!("<{level}>");
+        if has_label {
+            text.push_str(&self.take_name()?);
+        }
+        Ok(Name { text, span: self.span_from(start) })
     }
 
     fn fact_starts(&self) -> bool {
@@ -1185,24 +1273,42 @@ impl Parser {
             self.advance();
             only = true;
         }
-        let mut facts = Vec::new();
+        let (mut facts, mut fact_modules) = (Vec::new(), Vec::new());
         if self.fact_starts() {
-            facts.push(self.parse_fact()?);
-            while self.is_sym(",") {
+            loop {
+                match self.parse_module_ref()? {
+                    Some(m) => fact_modules.push(m),
+                    None => facts.push(self.parse_expr()?),
+                }
+                if !self.is_sym(",") {
+                    break;
+                }
                 self.advance();
-                facts.push(self.parse_fact()?);
             }
         }
-        let mut defs = Vec::new();
+        let (mut defs, mut def_modules) = (Vec::new(), Vec::new());
         if self.is_kw("DEF") || self.is_kw("DEFS") {
-            self.advance();
-            defs.push(self.parse_def_name()?);
-            while self.is_sym(",") {
-                self.advance();
-                defs.push(self.parse_def_name()?);
+            loop {
+                self.advance(); // DEF or `,`
+                match self.parse_module_ref()? {
+                    Some(m) => def_modules.push(m),
+                    None => defs.push(self.parse_def_name()?),
+                }
+                if !self.is_sym(",") {
+                    break;
+                }
             }
         }
-        Ok(ByClause { only, facts, defs })
+        Ok(ByClause { only, facts, fact_modules, defs, def_modules })
+    }
+
+    /// `MODULE M` in the lists of `BY`, `USE` and `HIDE`.
+    fn parse_module_ref(&mut self) -> PResult<Option<Name>> {
+        if !self.is_kw("MODULE") {
+            return Ok(None);
+        }
+        self.advance();
+        self.expect_ident().map(Some)
     }
 
     /// SANY `Proof()`: pushes a proof level, parses a terminal proof or a step list ending in QED.
@@ -1248,6 +1354,7 @@ impl Parser {
     }
 
     fn parse_step(&mut self) -> PResult<Step> {
+        let start = self.start();
         let code = self.header_code();
         if !self.correct_level(code) {
             return Err(self.error_here("step number has the wrong level".into()));
@@ -1265,7 +1372,7 @@ impl Parser {
             }
             proof = Some(self.parse_proof()?);
         }
-        Ok(Step { level, label, kind, proof })
+        Ok(Step { level, label, kind, proof, span: self.span_from(start) })
     }
 
     fn starts_definition(&self) -> bool {
@@ -1325,16 +1432,8 @@ impl Parser {
             Some("DEFINE") => {
                 self.advance();
                 let mut defs = Vec::new();
-                while self.starts_definition() {
-                    if self.is_kw("RECURSIVE") {
-                        self.advance();
-                        defs.push(Unit::Recursive(self.parse_decl_list()?));
-                    } else if self.is_kw("LOCAL") {
-                        self.advance();
-                        defs.push(self.parse_definition(true)?);
-                    } else {
-                        defs.push(self.parse_definition(false)?);
-                    }
+                while self.starts_definition() && !self.is_kw("RECURSIVE") {
+                    defs.push(self.parse_nested_def()?);
                 }
                 if defs.is_empty() {
                     return self.expected("a definition");
@@ -1342,14 +1441,19 @@ impl Parser {
                 StepKind::Define(defs)
             }
             Some("INSTANCE") => {
-                let inst = self.parse_instance_body()?;
-                StepKind::Define(vec![Unit::Instance { local: false, inst }])
+                StepKind::Define(vec![self.unit(|p| {
+                    Ok(UnitKind::Instance { local: false, inst: p.parse_instance_body()? })
+                })?])
             }
             _ => {
                 // a definition written directly as a step: `<1> P(b) == ...`
                 if self.is_ident_at(0) || self.prefix_decl_lex().is_some() {
-                    if let Some(def) = self.attempt(|p| p.parse_definition(false)) {
-                        return Ok(StepKind::Define(vec![def]));
+                    if let Some(def) = self.attempt(|p| p.unit(|p| p.parse_definition(false))) {
+                        let mut defs = vec![def];
+                        while self.starts_definition() && !self.is_kw("RECURSIVE") {
+                            defs.push(self.parse_nested_def()?);
+                        }
+                        return Ok(StepKind::Define(defs));
                     }
                 }
                 StepKind::Assert(self.parse_assertion()?)
@@ -1359,16 +1463,13 @@ impl Parser {
 
     fn parse_instance_body(&mut self) -> PResult<Instance> {
         self.expect_kw("INSTANCE")?;
-        let module = self.expect_ident()?;
+        let module = self.field_name()?;
         let mut subs = Vec::new();
         if self.is_kw("WITH") {
             self.advance();
             loop {
                 let n = match self.tok().clone() {
-                    Tok::Sym(op) if op != "_" && ops::infix(&op).is_some() => {
-                        self.advance();
-                        op
-                    }
+                    Tok::Sym(op) if op != "_" && ops::infix(&op).is_some() => self.name_here(op),
                     _ => self.expect_ident()?,
                 };
                 self.expect_sym("<-")?;
@@ -1383,17 +1484,17 @@ impl Parser {
         Ok(Instance { module, subs })
     }
 
-    fn parse_definition(&mut self, local: bool) -> PResult<Unit> {
+    fn parse_definition(&mut self, local: bool) -> PResult<UnitKind> {
         // prefix-operator definition: `- a == ...`
         if let Some(s) = self.prefix_decl_lex() {
             if self.is_ident_at(1) && self.is_sym_at(2, "==") {
-                self.advance();
+                let op = self.name_here(s);
                 let p = self.expect_ident()?;
                 self.advance(); // ==
                 let body = self.parse_expr()?;
-                return Ok(Unit::OpDef {
+                return Ok(UnitKind::OpDef {
                     local,
-                    def: OpDef { name: s, fixity: Fixity::Prefix, params: vec![Self::plain(p)], body },
+                    def: OpDef { name: op, fixity: Fixity::Prefix, params: vec![Self::plain(p)], body },
                 });
             }
         }
@@ -1407,18 +1508,18 @@ impl Parser {
             self.expect_sym("]")?;
             self.expect_sym("==")?;
             let body = self.parse_expr()?;
-            return Ok(Unit::FnDef { local, name, bounds, body });
+            return Ok(UnitKind::FnDef { local, name, bounds, body });
         }
         if let Tok::Sym(s) = self.tok().clone() {
             if ops::infix(&s).is_some() && self.is_ident_at(1) && self.is_sym_at(2, "==") {
-                self.advance();
+                let op = self.name_here(s);
                 let rhs = self.expect_ident()?;
                 self.advance(); // ==
                 let body = self.parse_expr()?;
-                return Ok(Unit::OpDef {
+                return Ok(UnitKind::OpDef {
                     local,
                     def: OpDef {
-                        name: s,
+                        name: op,
                         fixity: Fixity::Infix,
                         params: vec![Self::plain(name), Self::plain(rhs)],
                         body,
@@ -1426,12 +1527,12 @@ impl Parser {
                 });
             }
             if ops::postfix(&s).is_some() && self.is_sym_at(1, "==") {
-                self.advance();
-                self.advance();
+                let op = self.name_here(s);
+                self.advance(); // ==
                 let body = self.parse_expr()?;
-                return Ok(Unit::OpDef {
+                return Ok(UnitKind::OpDef {
                     local,
-                    def: OpDef { name: s, fixity: Fixity::Postfix, params: vec![Self::plain(name)], body },
+                    def: OpDef { name: op, fixity: Fixity::Postfix, params: vec![Self::plain(name)], body },
                 });
             }
         }
@@ -1439,14 +1540,14 @@ impl Parser {
         self.expect_sym("==")?;
         if self.is_kw("INSTANCE") {
             let inst = self.parse_instance_body()?;
-            return Ok(Unit::NamedInstance { local, name, params, inst });
+            return Ok(UnitKind::NamedInstance { local, name, params, inst });
         }
         let body = self.parse_expr()?;
-        Ok(Unit::OpDef { local, def: OpDef { name, fixity: Fixity::Plain, params, body } })
+        Ok(UnitKind::OpDef { local, def: OpDef { name, fixity: Fixity::Plain, params, body } })
     }
 
     // ---------- modules ----------
-    fn parse_unit(&mut self) -> PResult<Unit> {
+    fn parse_unit(&mut self) -> PResult<UnitKind> {
         let kw = match self.tok() {
             Tok::Kw(k) => Some(*k),
             _ => None,
@@ -1454,7 +1555,7 @@ impl Parser {
         match kw {
             Some("CONSTANT") | Some("CONSTANTS") => {
                 self.advance();
-                Ok(Unit::Constants(self.parse_decl_list()?))
+                Ok(UnitKind::Constants(self.parse_decl_list()?))
             }
             Some("VARIABLE") | Some("VARIABLES") => {
                 self.advance();
@@ -1463,45 +1564,45 @@ impl Parser {
                     self.advance();
                     v.push(self.expect_ident()?);
                 }
-                Ok(Unit::Variables(v))
+                Ok(UnitKind::Variables(v))
             }
             Some("RECURSIVE") => {
                 self.advance();
-                Ok(Unit::Recursive(self.parse_decl_list()?))
+                Ok(UnitKind::Recursive(self.parse_decl_list()?))
             }
             Some(k @ ("ASSUME" | "ASSUMPTION" | "AXIOM")) => {
                 let _ = k;
                 self.advance();
                 let name = self.optional_name();
-                Ok(Unit::Assume { name, expr: self.parse_expr()? })
+                Ok(UnitKind::Assume { name, expr: self.parse_expr()? })
             }
             Some(k @ ("THEOREM" | "LEMMA" | "PROPOSITION" | "COROLLARY")) => {
                 self.advance();
                 let name = self.optional_name();
                 let expr = self.parse_assertion()?;
                 let proof = if self.begins_proof() { Some(self.parse_proof()?) } else { None };
-                Ok(Unit::Theorem { kind: k.to_string(), name, expr, proof })
+                Ok(UnitKind::Theorem { kind: k.to_string(), name, expr, proof })
             }
             Some(k @ ("USE" | "HIDE")) => {
                 self.advance();
                 let clause = self.parse_by_clause(false)?;
-                Ok(Unit::Use { hide: k == "HIDE", clause })
+                Ok(UnitKind::Use { hide: k == "HIDE", clause })
             }
             Some("LOCAL") => {
                 self.advance();
                 if self.is_kw("INSTANCE") {
-                    Ok(Unit::Instance { local: true, inst: self.parse_instance_body()? })
+                    Ok(UnitKind::Instance { local: true, inst: self.parse_instance_body()? })
                 } else {
                     self.parse_definition(true)
                 }
             }
-            Some("INSTANCE") => Ok(Unit::Instance { local: false, inst: self.parse_instance_body()? }),
+            Some("INSTANCE") => Ok(UnitKind::Instance { local: false, inst: self.parse_instance_body()? }),
             Some("EXTENDS") => Err(self.error_here("`EXTENDS` must come right after the module header".into())),
             _ => self.parse_definition(false),
         }
     }
 
-    fn optional_name(&mut self) -> Option<String> {
+    fn optional_name(&mut self) -> Option<Name> {
         if self.is_ident_at(0) && self.is_sym_at(1, "==") {
             let n = self.expect_ident().ok();
             self.advance();
@@ -1512,12 +1613,13 @@ impl Parser {
     }
 
     pub fn parse_module(&mut self) -> PResult<Module> {
+        let start = self.start();
         if !matches!(self.tok(), Tok::Sep) {
             return self.expected("`---- MODULE`");
         }
         self.advance();
         self.expect_kw("MODULE")?;
-        let name = self.expect_ident()?;
+        let name = self.field_name()?;
         if !matches!(self.tok(), Tok::Sep) {
             return self.expected("`----` after the module name");
         }
@@ -1525,10 +1627,10 @@ impl Parser {
         let mut extends = Vec::new();
         if self.is_kw("EXTENDS") {
             self.advance();
-            extends.push(self.expect_ident()?);
+            extends.push(self.field_name()?);
             while self.is_sym(",") {
                 self.advance();
-                extends.push(self.expect_ident()?);
+                extends.push(self.field_name()?);
             }
         }
         let mut units = Vec::new();
@@ -1541,15 +1643,15 @@ impl Parser {
                 Tok::Eof => return self.expected("`====` to end the module"),
                 Tok::Sep => {
                     if matches!(self.tok_at(1), Tok::Kw("MODULE")) {
-                        units.push(Unit::Module(self.parse_module()?));
+                        units.push(self.unit(|p| Ok(UnitKind::Module(p.parse_module()?)))?);
                     } else {
                         self.advance();
                     }
                 }
-                _ => units.push(self.parse_unit()?),
+                _ => units.push(self.unit(Self::parse_unit)?),
             }
         }
-        Ok(Module { name, extends, units })
+        Ok(Module { name, extends, units, span: self.span_from(start) })
     }
 }
 
