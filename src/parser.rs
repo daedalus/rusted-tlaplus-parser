@@ -283,8 +283,14 @@ impl Parser {
             if self.at_boundary() || self.at_step_header() {
                 break;
             }
-            let lex = match self.tok() {
-                Tok::Sym(s) => s.clone(),
+            let (lex, postfix, infix) = match self.tok() {
+                Tok::Sym(s) => {
+                    let (postfix, infix) = (ops::postfix(s), ops::infix(s));
+                    if postfix.is_none() && infix.is_none() && s != "::" {
+                        break;
+                    }
+                    (s.clone(), postfix, infix)
+                }
                 _ => break,
             };
             if lex == "::" {
@@ -309,7 +315,7 @@ impl Parser {
                 self.raise()?;
                 continue;
             }
-            if let Some(info) = ops::postfix(&lex) {
+            if let Some(info) = postfix {
                 match self.compare(ctx, &lex, &info)? {
                     Cmp::Consume => {
                         self.last_op = Some(info);
@@ -324,7 +330,7 @@ impl Parser {
                     Cmp::Stop => break,
                 }
             }
-            if let Some(info) = ops::infix(&lex) {
+            if let Some(info) = infix {
                 match self.compare(ctx, &lex, &info)? {
                     Cmp::Consume => {
                         self.last_op = Some(info);
@@ -356,12 +362,13 @@ impl Parser {
             return Err(self.error_here("expected an expression to the right of the junction bullet".into()));
         }
         let lex = match self.tok() {
-            Tok::Sym(s) => Some(s.clone()),
-            Tok::Kw(k) => Some((*k).to_string()),
-            _ => None,
+            Tok::Sym(s) => s.as_str(),
+            Tok::Kw(k) => k,
+            _ => "",
         };
-        if let Some(lex) = lex {
-            if let Some(info) = ops::prefix_for(self.dialect, &lex) {
+        if !lex.is_empty() {
+            if let Some(info) = ops::prefix_for(self.dialect, lex) {
+                let lex = lex.to_string();
                 // SANY (OperatorStack.reduceStack, mixfix case): unary minus is looked up as `-.`
                 // (12-12) and conflicts with a preceding operator that binds tighter, e.g. `x * -y`.
                 if let Some(c) = ctx {
@@ -420,6 +427,9 @@ impl Parser {
     }
 
     fn parse_atom(&mut self) -> PResult<ExprKind> {
+        if matches!(self.tok(), Tok::Ident(_)) {
+            return self.parse_name_ref(true);
+        }
         let t = self.tok().clone();
         match t {
             Tok::Number(n) => {
@@ -441,7 +451,6 @@ impl Parser {
                 self.advance();
                 Ok(ExprKind::Str(s))
             }
-            Tok::Ident(_) => self.parse_name_ref(true),
             Tok::Kw(k) => match k {
                 "IF" => self.parse_if(),
                 "CASE" => self.parse_case(),

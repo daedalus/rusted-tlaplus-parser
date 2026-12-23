@@ -34,7 +34,7 @@ const KEYWORDS: &[&str] = &[
     "SUFFICES", "HAVE", "TAKE", "WITNESS", "PICK", "USE", "HIDE", "DEFINE",
 ];
 
-/// Longest match first.
+/// Longest match first. All ASCII.
 const SYMS: &[&str] = &[
     "-+->", "(\\X)", "<=>", "|->", "::=", "...", ">>_", "(+)", "(-)", "(.)", "(/)", "=>", "->",
     "<-", "<<", ">>", "<>", "[]", "==", ":=", ":>", "<:", "::", "/\\", "..", "!!", "@@", "##", "$$",
@@ -203,7 +203,7 @@ impl Lexer {
                 } else {
                     Tok::Error(format!("invalid identifier `{word}`"))
                 }
-            } else if let Some(k) = KEYWORDS.iter().find(|k| **k == word) {
+            } else if let Some(k) = KEYWORDS.iter().find(|k| c.is_ascii_uppercase() && **k == word) {
                 Tok::Kw(k)
             } else {
                 Tok::Ident(word)
@@ -313,8 +313,8 @@ impl Lexer {
         }
 
         for s in SYMS {
-            if self.starts_with(s) {
-                self.bump_n(s.chars().count());
+            if char::from(s.as_bytes()[0]) == c && self.starts_with(s) {
+                self.bump_n(s.len());
                 return Tok::Sym((*s).to_string());
             }
         }

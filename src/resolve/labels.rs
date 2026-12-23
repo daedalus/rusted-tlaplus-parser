@@ -215,7 +215,7 @@ impl<'s> Resolver<'s> {
     /// definition or label.
     fn label_parameters(&mut self, name: &str, args: &'s [Expr], span: Span) {
         let bound = self.label_scopes.last().unwrap().bound.clone();
-        let mut given = HashSet::new();
+        let mut given = std::collections::HashSet::new();
         for a in args {
             let ExprKind::Ident(arg) = &a.kind else { continue };
             let id = self.lookup(ops::canonical(arg));
