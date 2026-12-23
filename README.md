@@ -191,7 +191,6 @@ Name resolution, compared by verdict (accepted or rejected) with level checking 
 |-----|------:|-----------:|
 | `tlaplus/Examples`, with CommunityModules and the TLAPS library | 430 | 0 |
 | random modules (`difftest/gen_names.py`, seed 4) | 14,000 | 19, all [known differences](docs/SANY_NOTES.md#deliberate-differences) |
-
 | random modules with labels and selectors (`difftest/gen_labels.py`) | 28,000 | 38, all known differences |
 
 The same with level checking turned on:
