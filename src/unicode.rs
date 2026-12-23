@@ -67,6 +67,16 @@ pub static UNICODE_OPS: &[(char, &str)] = &[
     ('‖', "||"),
     ('≀', "\\wr"),
     ('⁺', "^+"),
+    // Punctuation and quantifiers, from the token definitions in tla+.jj.
+    ('∀', "\\A"),
+    ('∃', "\\E"),
+    ('≜', "=="),
+    ('∷', "::"),
+    ('⟨', "<<"),
+    ('⟩', ">>"),
+    ('→', "->"),
+    ('←', "<-"),
+    ('↦', "|->"),
 ];
 
 pub fn lookup(c: char) -> Option<&'static str> {

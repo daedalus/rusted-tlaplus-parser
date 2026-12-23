@@ -295,7 +295,11 @@ impl Lexer {
                         text.push(ch);
                         self.bump();
                     }
-                    Tok::Sym(text)
+                    Tok::Sym(match text.as_str() {
+                        "\\forall" => "\\A".into(),
+                        "\\exists" => "\\E".into(),
+                        _ => text,
+                    })
                 }
                 Some('/') => {
                     self.bump_n(2);
@@ -316,7 +320,14 @@ impl Lexer {
         }
         self.bump();
         if let Some(ascii) = self.unicode.then(|| crate::unicode::lookup(c)).flatten() {
+            if c == '⟩' && self.peek() == Some('_') {
+                self.bump();
+                return Tok::Sym(">>_".into());
+            }
             return Tok::Sym(ascii.to_string());
+        }
+        if self.unicode && matches!(c, 'ℕ' | 'ℤ' | 'ℝ') {
+            return Tok::Ident(c.to_string()); // an ordinary name; no standard module defines it
         }
         Tok::Error(format!("unexpected character `{c}`"))
     }

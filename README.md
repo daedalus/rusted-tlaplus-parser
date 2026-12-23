@@ -101,7 +101,9 @@ assert_eq!(x.declared.unwrap().span.to_string(), "3:10-3:11");
   `Symbol::instance_of`. `Resolution::substitutions` tells what replaces each constant and variable.
 - Problems are reported as `Diagnostic`s with a position. `Code::sany` gives SANY's number for them.
 
-Not checked yet: labels, and what follows an operator name in a subexpression selector (`Op!1!2`).
+- Labels are checked: `A == \A x \in S : lab(x) :: P` must list exactly the variables bound inside
+  the definition. Selectors such as `A!lab(1)!2` are followed through the definition, and
+  `Resolution::selected_at` gives the expression they pick.
 
 ## Levels
 
@@ -177,6 +179,7 @@ Parse-level accept/reject verdicts (and expression tree shapes, for 400+ cases) 
 | curated syntax probes (expressions, units, modules, proofs, Unicode) | 3,810 | 0 |
 | random expressions, junction layouts, TLAPS proof trees, standard-operator chains — vs current SANY | 32,000 (two fresh seeds) | 0 |
 | same probes — vs SANY 2.19 with `--sany-2024` | 3,810 | 0 |
+| random operator applications, selectors, field names, proof steps and `ASSUME` items (`difftest/gen_tokens.py`, current SANY) | 40,000 | 0 |
 | real specs: [`tlaplus/Examples`](https://github.com/tlaplus/Examples) + this project's models | 436 | 0 |
 
 (For real specs, modules that are not on SANY's path were replaced by empty stub modules, which
@@ -189,16 +192,20 @@ Name resolution, compared by verdict (accepted or rejected) with level checking 
 | `tlaplus/Examples`, with CommunityModules and the TLAPS library | 430 | 0 |
 | random modules (`difftest/gen_names.py`, seed 4) | 14,000 | 19, all [known differences](docs/SANY_NOTES.md#deliberate-differences) |
 
+| random modules with labels and selectors (`difftest/gen_labels.py`) | 28,000 | 38, all known differences |
+
 The same with level checking turned on:
 
 | Set | Cases | Mismatches |
 |-----|------:|-----------:|
 | real specs: `tlaplus/Examples` | 430 | 0 |
-| random modules stressing levels | 18,000 | 131 |
+| random modules stressing levels | 18,000 | 95 |
+| `.tla` files of the `tlaplus` and `tlapm` repositories | 1,589 | 7 |
 
-Of the 131, 108 are function definitions that SANY cannot parse, 20 are false alarms of SANY about
-`RECURSIVE` definitions, and 3 are errors in recursive definitions that SANY misses (see "Deliberate
-differences" in [`docs/SANY_NOTES.md`](docs/SANY_NOTES.md)).
+Of the 95, 83 are valid modules that SANY cannot parse, 9 are false alarms of SANY about `RECURSIVE`
+definitions, and 3 are errors in recursive definitions that SANY misses (see "Deliberate differences"
+in [`docs/SANY_NOTES.md`](docs/SANY_NOTES.md)). Of the 7, SANY cannot parse 4, does not find a nested
+module in 1, and 2 import a module that is not bundled here (`_Possible`).
 
 ## Example
 

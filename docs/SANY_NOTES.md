@@ -54,8 +54,26 @@ before the label must satisfy `prec(stackOp, lastOp)`, otherwise the label would
   it instead. `PICK` names are visible in the steps after it, not in its own proof.
 - A file may hold more modules after the root module. SANY looks there last, and cuts such a module
   off at the first line starting with `====`.
+- The parameters of a label must be exactly the variables bound between the label and the enclosing
+  definition, named theorem, named step or label. Parameters of the definition itself are not among
+  them: for `A(p) == \E x : lab(x) :: x = p` one writes `A(1)!lab(2)`. Labels are not allowed in an
+  `EXCEPT` value, or after a `NEW` in a nested `ASSUME`/`PROVE`.
+- Selectors (`selectorToNode`): directly after a name, names are labels. After `!:` or a position
+  they are names defined by the selected `LET`. `!1` and `!<<` pick the first operand, `!>>` the
+  second of exactly two, `!(e)` and `!@` the body of a quantifier, `CHOOSE`, set or function
+  constructor or `LAMBDA`, whose domains are `!1`, `!2`, .... `A \X B \X C` has three operands. Part of
+  a `CASE` needs two positions.
+- A clause of an `ASSUME`/`PROVE` after a `NEW` can be selected only in the proof of that theorem or
+  step, or after the proof for `SUFFICES`.
 
 ### Deliberate differences
+- `THEOREM T == ASSUME ... PROVE ...` in `M`: SANY rejects `T` as an expression (4355), but not `I!T`
+  with `I == INSTANCE M`. This crate rejects both.
+- SANY stops with an internal error when a selector goes through another selector into an
+  instantiated definition (`A == I!B!1` and then `A!1!1`), or uses a label of a `LET`
+  definition inside an `ASSUME`/`PROVE`. This crate resolves them.
+- For `A == I!B!:!g`, where `g` has no parameters, SANY takes `A!1` to be `g`. This crate rejects it,
+  as both do when `B` is not instantiated.
 - `CONSTANT c` in `M`, and `c(_)` in scope: SANY rejects `INSTANCE M WITH c <- 1`, because it
   builds the default `c <- c` before looking at `WITH`. This crate accepts it.
 - Without the `WITH`, SANY accepts it if that `c(_)` is an operator parameter; this crate always
@@ -66,6 +84,9 @@ before the label must satisfy `prec(stackOp, lastOp)`, otherwise the label would
   only looks at the last one. This crate accepts the same definitions.
 - SANY cannot parse `[A]_v` or `LET` in the head of a function definition, as in
   `f[x \in [A]_v] == ...`. This crate accepts both.
+- SANY's parser rejects the sets `{a, e \in S}` and `{<<a, e>> \in S}`, a module header split
+  over several lines, and a prefix operator as the last substitution before `IN`, as in
+  `LET I == INSTANCE M WITH F <- ~ IN ...`. This crate accepts them.
 
 ## Levels (`levelCheck` in `semantic/*Node.java`)
 - The level of an expression is computed with parameters taken as constants. Next to it SANY keeps
@@ -90,4 +111,4 @@ before the label must satisfy `prec(stackOp, lastOp)`, otherwise the label would
   state function. This crate repeats the check until nothing changes, so each operator has its own
   level.
 - SANY does not check the bodies of `LAMBDA`s in the second pass, so it can miss an error there.
-- Subexpression selectors (`Op!1!2`) are taken to be constants, so errors can be missed.
+- Subexpression selectors (`Op!lab`, `Op!1!2`) are taken to be constants, so errors can be missed.

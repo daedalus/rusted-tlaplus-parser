@@ -67,3 +67,15 @@ python3 names_cmp.py --levels ../target/release/names pv:tla2tools.jar /tmp/leve
 ```
 
 This crate reports the expected code for all level errors in SANY's error corpus.
+
+## Round 7 (labels and selectors)
+- `gen_labels.py DIR N SEED` writes random modules with labels and with names such as `D(1)!lab(2)!3`,
+  which follow the selected definitions and mostly stay valid. Compare them like those of round 5:
+
+```
+python3 gen_labels.py /tmp/labels 6000 1
+python3 names_cmp.py ../target/release/names pv:tla2tools.jar /tmp/labels
+```
+
+- `gen_tokens.py DIR N SEED` writes unusual uses of operators as names, selectors, keywords as fields,
+  proof steps and `ASSUME` items. Compare parse-level verdicts with `PV.java`.

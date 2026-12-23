@@ -171,7 +171,11 @@ pub enum UnitKind {
 pub struct ByClause {
     pub only: bool,
     pub facts: Vec<Expr>,
+    /// `MODULE M` among the facts.
+    pub fact_modules: Vec<Name>,
     pub defs: Vec<Name>,
+    /// `MODULE M` after `DEF`.
+    pub def_modules: Vec<Name>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -379,7 +383,9 @@ impl Display for Expr {
             Apply { name, args } => write!(f, "{name}({})", join(args, ", ")),
             Qualified(segs) => write!(f, "{}", join(segs, "!")),
             Prefix { op, arg } => {
-                if op.starts_with('\\') || op.chars().all(|c| c.is_ascii_alphabetic()) {
+                let arg = arg.to_string();
+                // `- -x` must not become `--x`
+                if op.starts_with('\\') || op.chars().all(|c| c.is_ascii_alphabetic()) || arg.starts_with('-') {
                     write!(f, "{op} {arg}")
                 } else {
                     write!(f, "{op}{arg}")
@@ -562,11 +568,16 @@ fn clause_text(c: &ByClause) -> String {
     if c.only {
         out += " ONLY";
     }
-    if !c.facts.is_empty() {
-        out += &format!(" {}", join(&c.facts, ", "));
+    let list = |names: Vec<String>, modules: &[Name]| -> Vec<String> {
+        names.into_iter().chain(modules.iter().map(|m| format!("MODULE {m}"))).collect()
+    };
+    let facts = list(c.facts.iter().map(|f| f.to_string()).collect(), &c.fact_modules);
+    let defs = list(c.defs.iter().map(|d| d.to_string()).collect(), &c.def_modules);
+    if !facts.is_empty() {
+        out += &format!(" {}", facts.join(", "));
     }
-    if !c.defs.is_empty() {
-        out += &format!(" DEF {}", join(&c.defs, ", "));
+    if !defs.is_empty() {
+        out += &format!(" DEF {}", defs.join(", "));
     }
     out
 }

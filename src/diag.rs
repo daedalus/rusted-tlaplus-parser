@@ -13,6 +13,8 @@ pub enum Severity {
 pub enum Code {
     Syntax,
     ModuleNotFound,
+    /// `BY MODULE M` where `M` is not part of the specification.
+    ModuleNotImported,
     ModuleNameMismatch,
     CircularDependency,
     ModuleRedefined,
@@ -29,6 +31,22 @@ pub enum Code {
     OperatorAsExpression,
     /// `x!1` where `x` is a variable, parameter, ...
     NoSubexpressions,
+    /// `F!1!2` where the selected expression does not have such a part, or where that part
+    /// cannot be used.
+    InvalidSelector,
+    /// `F!lab` where `F` has no label `lab`.
+    NoSuchLabel,
+    LabelArgumentCount,
+    /// The arguments in `F(1)!lab(2)` do not match the parameters and bound variables passed.
+    SelectorArgumentCount,
+    /// A label must have exactly the variables bound inside its definition as parameters.
+    LabelRepeatedParameter,
+    LabelMissingParameter,
+    LabelExtraParameter,
+    LabelOutsideDefinition,
+    LabelUnderNestedNew,
+    LabelInExcept,
+    DuplicateLabel,
     ExtendsConflict,
     /// Two imported definitions share a name; the first one is used.
     AmbiguousName,
@@ -97,7 +115,8 @@ impl Code {
         use Code::*;
         Some(match self {
             Syntax | OperatorAsExpression | StepAsFact => return None,
-            NoSubexpressions => 4005,
+            NoSuchLabel | SelectorArgumentCount => 4004,
+            NoSubexpressions | InvalidSelector | ModuleNotImported => 4005,
             UndefinedSymbol => 4200,
             SymbolRedefined => 4201,
             BuiltinRedefined => 4202,
@@ -123,6 +142,14 @@ impl Code {
             RecursiveArity => 4292,
             RecursiveWrongLevel => 4293,
             IllegalInRecursiveSection => 4294,
+            LabelRepeatedParameter => 4330,
+            LabelMissingParameter => 4331,
+            LabelExtraParameter => 4332,
+            LabelOutsideDefinition => 4333,
+            LabelUnderNestedNew => 4334,
+            LabelInExcept => 4335,
+            DuplicateLabel => 4336,
+            LabelArgumentCount => 4337,
             NamedImplicitStep => 4350,
             StepAsExpression => 4351,
             AssumeProveAsExpression => 4355,

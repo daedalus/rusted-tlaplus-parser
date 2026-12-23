@@ -2,13 +2,16 @@
 //!
 //! The scoping rules are those of SANY's semantic pass (`tla2sany/semantic/Generator.java`):
 //! a name must be declared before it is used, and may not be declared again while it is in scope.
-//! Labels and the insides of subexpression selectors (`Op!1!2`) are not checked. See
+//! Labels and subexpression selectors (`Op!lab`, `Op!1!2`) are resolved too. See
 //! [`crate::levels`] for what comes next.
 use crate::ast::*;
 use crate::diag::{Code, Diagnostic};
 use crate::loader::Spec;
 use crate::ops;
 use std::collections::{HashMap, HashSet};
+
+mod labels;
+use labels::{Body, Found, Goal, Label, LabelScope, Selection, path};
 
 /// A place in a [`Spec`]; `file` indexes [`Spec::files`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -79,6 +82,7 @@ pub struct Resolution {
     refs: HashMap<Location, SymbolId>,
     instances: HashMap<Location, Vec<(SymbolId, Substitution)>>,
     module_symbols: HashMap<Location, Vec<SymbolId>>,
+    selected: HashMap<Location, Location>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -103,6 +107,13 @@ impl Resolution {
     /// named proof step, the span of the [`Step`].
     pub fn symbol_at(&self, file: usize, span: Span) -> Option<SymbolId> {
         self.refs.get(&Location { file, span }).copied()
+    }
+
+    /// The expression picked by a qualified name with labels or subexpression selectors, such as
+    /// `Op!lab` or `Op!1`, given its span. Its parameters and bound variables stand for the
+    /// arguments in the name.
+    pub fn selected_at(&self, file: usize, span: Span) -> Option<Location> {
+        self.selected.get(&Location { file, span }).copied()
     }
 
     /// The substitutions made by the `INSTANCE` whose unit has this span: one for each constant
@@ -132,6 +143,16 @@ pub fn resolve(spec: &Spec) -> Resolution {
         proof_levels: Vec::new(),
         not_expressions: HashMap::new(),
         define_steps: HashSet::new(),
+        bodies: HashMap::new(),
+        lets: HashMap::new(),
+        labels: Vec::new(),
+        label_scopes: Vec::new(),
+        selections: HashMap::new(),
+        goals: Vec::new(),
+        goal: None,
+        goal_after_new: false,
+        assume_depths: Vec::new(),
+        except_values: 0,
     };
     for (name, arity) in BUILTINS {
         let symbol = r.new_symbol(name, SymbolKind::Builtin, vec![0; *arity], None);
@@ -195,9 +216,13 @@ enum Use {
     Operator(usize),
     /// In `BY`, `USE` or `HIDE`.
     Fact,
+    /// After `DEF`.
+    Definition,
 }
 
 type Args<'e> = Option<&'e [Expr]>;
+/// A part of a qualified name with its arguments. The name of `!(x, y)` is empty.
+type Part<'e> = (&'e str, Args<'e>);
 
 struct Resolver<'s> {
     spec: &'s Spec,
@@ -218,6 +243,22 @@ struct Resolver<'s> {
     not_expressions: HashMap<SymbolId, Code>,
     /// `DEFINE` steps, which may appear after `DEF`.
     define_steps: HashSet<SymbolId>,
+    /// What each operator, theorem and step stands for.
+    bodies: HashMap<SymbolId, Body<'s>>,
+    /// The names defined by each `LET` expression.
+    lets: HashMap<Location, HashMap<String, SymbolId>>,
+    labels: Vec<Label<'s>>,
+    label_scopes: Vec<LabelScope>,
+    /// What each qualified name with selectors stands for.
+    selections: HashMap<Location, Selection<'s>>,
+    goals: Vec<Goal>,
+    /// The goal whose `ASSUME` is being resolved, and whether a `NEW` was seen in it.
+    goal: Option<usize>,
+    goal_after_new: bool,
+    /// For each enclosing `ASSUME`, whether a `NEW` was seen in it.
+    assume_depths: Vec<bool>,
+    /// Number of enclosing `EXCEPT` values.
+    except_values: usize,
 }
 
 impl<'s> Resolver<'s> {
@@ -330,7 +371,7 @@ impl<'s> Resolver<'s> {
     }
 
     // ---------- modules ----------
-    fn module(&mut self, m: &Module) -> usize {
+    fn module(&mut self, m: &'s Module) -> usize {
         let index = self.modules.len();
         self.modules.push(ResolvedModule { scope: Scope::default(), parameter_free: true });
         let outer = std::mem::replace(&mut self.module, index);
@@ -384,7 +425,7 @@ impl<'s> Resolver<'s> {
         }
     }
 
-    fn top_level_unit(&mut self, u: &Unit) {
+    fn top_level_unit(&mut self, u: &'s Unit) {
         let declaration = match &u.kind {
             UnitKind::Variables(_) => Some("a VARIABLE declaration"),
             UnitKind::Constants(_) => Some("a CONSTANT declaration"),
@@ -405,23 +446,28 @@ impl<'s> Resolver<'s> {
             UnitKind::Variables(vs) => vs.iter().for_each(|v| {
                 self.declare(v, SymbolKind::Variable, vec![]);
             }),
-            UnitKind::Assume { name, expr } => {
-                self.expr(expr);
-                if let Some(n) = name {
-                    self.declare(n, SymbolKind::Assumption, vec![]);
-                }
+            UnitKind::Assume { name: Some(name), expr } => {
+                let (_, labels) = self.labelled(|r| r.expr(expr));
+                let id = self.declare(name, SymbolKind::Assumption, vec![]);
+                self.define_statement(id, expr, None, labels);
             }
+            UnitKind::Assume { name: None, expr } => self.expr(expr),
             UnitKind::Theorem { name, expr, proof, .. } => {
-                let assumed = self.assertion(expr);
-                if let Some(n) = name {
+                let (assumed, goal) = if let Some(n) = name {
+                    let ((scope, goal), labels) = self.labelled(|r| r.goal(expr, true, false));
                     let id = self.declare(n, SymbolKind::Theorem, vec![]);
-                    if matches!(expr.kind, ExprKind::AssumeProve { .. }) {
+                    self.define_statement(id, expr, goal, labels);
+                    if goal.is_some() {
                         self.not_expressions.insert(id, Code::AssumeProveAsExpression);
                     }
-                }
+                    (scope, goal)
+                } else {
+                    (self.assertion(expr), None)
+                };
                 self.scopes.push(assumed);
                 proof.iter().for_each(|p| self.proof(p));
                 self.scopes.pop();
+                self.end_proof(goal);
             }
             UnitKind::Use { hide, clause } => self.clause(clause, *hide),
             UnitKind::Module(m) => {
@@ -445,27 +491,30 @@ impl<'s> Resolver<'s> {
 
     // ---------- definitions ----------
     /// A unit that may also occur in `LET` or `DEFINE`.
-    fn definition(&mut self, u: &Unit, top_level: bool) {
+    fn definition(&mut self, u: &'s Unit, top_level: bool) {
         match &u.kind {
             UnitKind::OpDef { local, def } => {
                 self.scopes.push(Scope::default());
                 let params = self.declare_params(&def.params);
                 let recursive = self.begin_definition(&def.name, &params);
-                self.expr(&def.body);
+                let (_, labels) = self.labelled(|r| r.expr(&def.body));
                 self.scopes.pop();
-                self.end_definition(&def.name, params, None, *local, recursive);
+                if let Some(id) = self.end_definition(&def.name, params, None, *local, recursive) {
+                    self.define_operator(id, &def.body, labels);
+                }
             }
             UnitKind::FnDef { local, name, bounds, body } => {
                 self.scopes.push(Scope::default());
-                self.bounds(bounds);
+                let variables = self.bounds(bounds);
                 let recursive = self.begin_definition(name, &[]);
                 let scope = self.scopes.pop().unwrap();
                 // Unlike an operator, a function is visible in its own body.
                 let id = self.end_definition(name, vec![], None, *local, recursive);
                 self.scopes.push(scope);
-                self.expr(body);
+                let (_, labels) = self.labelled(|r| r.binding(&variables, body));
                 self.scopes.pop();
                 if let Some(id) = id {
+                    self.define_function(id, bounds, body, labels);
                     let args = bounds.iter().flat_map(|b| &b.names).count();
                     self.out.symbols[id.0].fn_args = Some(args);
                 }
@@ -550,7 +599,7 @@ impl<'s> Resolver<'s> {
 
     // ---------- INSTANCE ----------
     /// Checks the `WITH` clause and records what replaces each parameter of the module.
-    fn substitutions(&mut self, unit: Span, inst: &Instance) -> Option<usize> {
+    fn substitutions(&mut self, unit: Span, inst: &'s Instance) -> Option<usize> {
         let Some(module) = self.find_module(&inst.module) else {
             inst.subs.iter().for_each(|(_, e)| self.lenient_arg(e));
             return None;
@@ -615,7 +664,7 @@ impl<'s> Resolver<'s> {
         SymbolId(self.out.symbols.len() - 1)
     }
 
-    fn named_instance(&mut self, unit: Span, local: bool, name: &Name, params: &[OpDecl], inst: &Instance) {
+    fn named_instance(&mut self, unit: Span, local: bool, name: &Name, params: &[OpDecl], inst: &'s Instance) {
         self.scopes.push(Scope::default());
         let params = self.declare_params(params);
         let module = self.substitutions(unit, inst);
@@ -630,7 +679,7 @@ impl<'s> Resolver<'s> {
         self.out.symbols[id.0].local = local;
     }
 
-    fn unnamed_instance(&mut self, unit: Span, local: bool, inst: &Instance, top_level: bool) {
+    fn unnamed_instance(&mut self, unit: Span, local: bool, inst: &'s Instance, top_level: bool) {
         let Some(module) = self.substitutions(unit, inst) else { return };
         for id in self.instantiable(module) {
             if self.sym(id).kind == SymbolKind::Instance {
@@ -681,74 +730,97 @@ impl<'s> Resolver<'s> {
     }
 
     /// Resolves `A(x)!B!C(y)`: the longest chain of instance names, then an operator. Anything
-    /// after a complete operator name selects a subexpression or label and is not checked.
-    fn reference(&mut self, segs: &[(&str, Args<'_>)], span: Span, usage: Use) {
+    /// after a complete operator name selects a label or subexpression.
+    fn reference(&mut self, segs: &[Part<'s>], span: Span, usage: Use) {
+        let Some(found) = self.find_operator(segs, 0, None, span, usage) else { return };
+        let (id, name) = (found.symbol, path(&segs[..=found.at]));
+        self.refer(span, id);
+        if found.at + 1 < segs.len() {
+            if let Some(selection) = self.select(segs, found, span, usage) {
+                let at = self.at(span);
+                if let Some(expression) = self.selected_location(&selection) {
+                    self.out.selected.insert(at, expression);
+                }
+                self.selections.insert(at, selection);
+            }
+            return;
+        }
+        if let Use::Operator(want) = usage {
+            let params = &self.sym(id).params;
+            if params.len() != want {
+                let message = format!("`{name}` has {} parameter(s), but an operator with {want} is required", params.len());
+                self.report(Code::OperatorArgumentArity, span, message);
+            } else if params.iter().any(|n| *n > 0) {
+                let message = format!("`{name}` takes operators as arguments, so it cannot be an argument itself");
+                self.report(Code::OperatorArgumentArity, span, message);
+            }
+        }
+        if let Some(&code) = self.not_expressions.get(&self.source(id)) {
+            if usage == Use::Expr {
+                self.report(code, span, format!("`{name}` does not name an expression"));
+            } else if code == Code::StepAsFact {
+                self.report(code, span, format!("step `{name}` does not state a fact"));
+            }
+        }
+    }
+
+    /// Finds the operator whose name starts at `segs[from]`, in `scope` if that is given, and
+    /// resolves its arguments. Returns `None` after reporting a problem.
+    fn find_operator(
+        &mut self, segs: &[Part<'s>], from: usize, scope: Option<&HashMap<String, SymbolId>>, span: Span, usage: Use,
+    ) -> Option<Found<'s>> {
         let mut name = String::new();
         let mut instance_params = 0;
-        let mut args: Vec<&Expr> = Vec::new();
-        for (i, (part, part_args)) in segs.iter().enumerate() {
+        let (mut args, mut all_args): (Vec<&'s Expr>, _) = (Vec::new(), Vec::new());
+        for (i, (part, part_args)) in segs.iter().enumerate().skip(from) {
             let last = i + 1 == segs.len();
             args.extend(part_args.iter().copied().flatten());
-            if i > 0 && is_selector(part) {
+            if i > from && is_selector(part) {
                 continue;
             }
             if !name.is_empty() {
                 name.push('!');
             }
             name.push_str(&self.key(part));
-            let Some(id) = self.lookup(&name) else { continue };
+            let Some(id) = scope.map_or_else(|| self.lookup(&name), |s| s.get(&name).copied()) else { continue };
             let (kind, params) = (self.sym(id).kind, self.sym(id).params.clone());
-            if !last && !matches!(kind, SymbolKind::Operator | SymbolKind::Instance | SymbolKind::Theorem | SymbolKind::Assumption) {
+            let selectable = matches!(kind, SymbolKind::Operator | SymbolKind::Instance | SymbolKind::Theorem | SymbolKind::Assumption)
+                || kind == SymbolKind::Step && self.not_expressions.get(&id) != Some(&Code::StepAsFact);
+            if !last && !selectable {
                 self.report(Code::NoSubexpressions, span, format!("`{name}` has no subexpressions to select"));
-                return;
+                return None;
             }
-            if let Use::Operator(want) = usage {
-                if last && params.len() != want {
-                    let message = format!("`{name}` has {} parameter(s), but an operator with {want} is required", params.len());
-                    self.report(Code::OperatorArgumentArity, span, message);
-                } else if params.iter().any(|n| *n > 0) {
-                    let message = format!("`{name}` takes operators as arguments, so it cannot be an argument itself");
-                    self.report(Code::OperatorArgumentArity, span, message);
-                }
-            } else {
+            if matches!(usage, Use::Expr | Use::Fact) {
                 let params = params.get(instance_params..).unwrap_or(&[]);
-                if args.len() == params.len() {
-                    for (a, n) in args.iter().zip(params) {
-                        self.arg(a, *n, &name);
-                    }
-                } else {
+                if args.len() != params.len() {
                     let message = format!("`{name}` takes {} argument(s), but {} given", params.len(), args.len());
                     self.report(Code::WrongArgumentCount, span, message);
                     args.iter().for_each(|a| self.lenient_arg(a));
+                    return None;
+                }
+                for (a, n) in args.iter().zip(params) {
+                    self.arg(a, *n, &name);
                 }
             }
-            args.clear();
+            all_args.append(&mut args);
             if kind == SymbolKind::Instance {
                 instance_params = params.len();
-                if last && usage != Use::Fact {
+                if last && !matches!(usage, Use::Fact | Use::Definition) {
                     self.report(Code::IncompleteName, span, format!("`{name}` is an INSTANCE; expected `{name}!Operator`"));
                 }
                 if !last {
                     continue;
                 }
             }
-            if let Some(&code) = self.not_expressions.get(&self.source(id)).filter(|_| last) {
-                if usage == Use::Expr {
-                    self.report(code, span, format!("`{name}` does not name an expression"));
-                } else if code == Code::StepAsFact {
-                    self.report(code, span, format!("step `{name}` does not state a fact"));
-                }
-            }
-            self.refer(span, id);
-            segs[i + 1..].iter().flat_map(|(_, a)| a.iter().copied().flatten()).for_each(|a| self.lenient_arg(a));
-            return;
+            return Some(Found { symbol: id, at: i, args: all_args });
         }
         args.into_iter().for_each(|a| self.lenient_arg(a));
         self.undefined(&name, span);
+        None
     }
 
     /// An argument where nothing is known about the parameter.
-    fn lenient_arg(&mut self, e: &Expr) {
+    fn lenient_arg(&mut self, e: &'s Expr) {
         match &e.kind {
             ExprKind::Lambda { params, body } => self.lambda(params, body),
             ExprKind::Ident(s) => {
@@ -762,7 +834,7 @@ impl<'s> Resolver<'s> {
         }
     }
 
-    fn arg(&mut self, e: &Expr, arity: usize, of: &str) {
+    fn arg(&mut self, e: &'s Expr, arity: usize, of: &str) {
         if arity == 0 {
             self.expr(e);
         } else {
@@ -772,7 +844,7 @@ impl<'s> Resolver<'s> {
     }
 
     /// A value that must be an operator with `arity` parameters: a name, a symbol or a `LAMBDA`.
-    fn operator_value(&mut self, e: &Expr, arity: usize, not_operator: Code, wrong_lambda: Code, of: &Name) {
+    fn operator_value(&mut self, e: &'s Expr, arity: usize, not_operator: Code, wrong_lambda: Code, of: &Name) {
         match &e.kind {
             ExprKind::Lambda { params, body } => {
                 if params.len() != arity {
@@ -786,7 +858,11 @@ impl<'s> Resolver<'s> {
                 self.reference(&[(s, None)], e.span, Use::Operator(arity));
                 self.recode(before, not_operator);
             }
-            ExprKind::Qualified(segs) if segs.iter().all(|s| s.args.is_none()) => {
+            ExprKind::Qualified(segs) if segs.last().is_some_and(|s| s.args.is_none() || s.name.is_empty()) => {
+                if segs.iter().any(|s| s.args.is_some()) {
+                    let message = "an operator given as an argument is named without arguments".to_string();
+                    return self.report(Code::InvalidSelector, e.span, message);
+                }
                 let before = self.out.diagnostics.len();
                 self.reference(&segments(segs), e.span, Use::Operator(arity));
                 self.recode(before, not_operator);
@@ -810,37 +886,33 @@ impl<'s> Resolver<'s> {
         }
     }
 
-    fn lambda(&mut self, params: &[Name], body: &Expr) {
+    fn lambda(&mut self, params: &'s [Name], body: &'s Expr) {
         self.scoped(|r| {
-            params.iter().for_each(|p| {
-                r.declare(p, SymbolKind::Param, vec![]);
-            });
-            r.expr(body);
+            let variables: Vec<_> = params.iter().map(|p| r.declare(p, SymbolKind::Param, vec![])).collect();
+            r.binding(&variables, body);
         });
     }
 
     // ---------- expressions ----------
-    fn bound_name(&mut self, b: &BoundName) {
+    fn bound_name(&mut self, b: &BoundName) -> Vec<SymbolId> {
         let names = match b {
             BoundName::Id(n) => std::slice::from_ref(n),
             BoundName::Tuple(v) => v,
         };
-        names.iter().for_each(|n| {
-            self.declare(n, SymbolKind::Param, vec![]);
-        });
+        names.iter().map(|n| self.declare(n, SymbolKind::Param, vec![])).collect()
     }
 
     /// Declares bound variables in the innermost scope. No domain can mention any of them.
-    fn bounds(&mut self, bounds: &[QBound]) {
+    fn bounds(&mut self, bounds: &'s [QBound]) -> Vec<SymbolId> {
         bounds.iter().flat_map(|b| &b.domain).for_each(|d| self.expr(d));
-        bounds.iter().flat_map(|b| &b.names).for_each(|n| self.bound_name(n));
+        bounds.iter().flat_map(|b| &b.names).flat_map(|n| self.bound_name(n)).collect()
     }
 
-    fn exprs(&mut self, es: &[Expr]) {
+    fn exprs(&mut self, es: &'s [Expr]) {
         es.iter().for_each(|e| self.expr(e));
     }
 
-    fn fields(&mut self, fields: &[(String, Expr)], span: Span) {
+    fn fields(&mut self, fields: &'s [(String, Expr)], span: Span) {
         for (i, (name, value)) in fields.iter().enumerate() {
             if fields[..i].iter().any(|(n, _)| n == name) {
                 self.report(Code::DuplicateField, span, format!("field `{name}` appears more than once"));
@@ -849,7 +921,7 @@ impl<'s> Resolver<'s> {
         }
     }
 
-    fn expr(&mut self, e: &Expr) {
+    fn expr(&mut self, e: &'s Expr) {
         use ExprKind::*;
         match &e.kind {
             Number(_) | Str(_) => {}
@@ -896,13 +968,13 @@ impl<'s> Resolver<'s> {
             SetFilter { name, domain, pred } => {
                 self.expr(domain);
                 self.scoped(|r| {
-                    r.bound_name(name);
-                    r.expr(pred);
+                    let variables = r.bound_name(name);
+                    r.binding(&variables, pred);
                 });
             }
             SetMap { expr: body, bounds } | FnCons { bounds, body } | Quant { bounds, body, .. } => self.scoped(|r| {
-                r.bounds(bounds);
-                r.expr(body);
+                let variables = r.bounds(bounds);
+                r.binding(&variables, body);
             }),
             FnSet { dom, range } => {
                 self.expr(dom);
@@ -918,7 +990,9 @@ impl<'s> Resolver<'s> {
                         }
                     }
                     self.except_depth += 1;
+                    self.except_values += 1;
                     self.expr(value);
+                    self.except_values -= 1;
                     self.except_depth -= 1;
                 }
             }
@@ -933,8 +1007,8 @@ impl<'s> Resolver<'s> {
             Choose { name, domain, body } => {
                 domain.iter().for_each(|d| self.expr(d));
                 self.scoped(|r| {
-                    r.bound_name(name);
-                    r.expr(body);
+                    let variables = r.bound_name(name);
+                    r.binding(&variables, body);
                 });
             }
             If { cond, then_branch, else_branch } => {
@@ -954,17 +1028,13 @@ impl<'s> Resolver<'s> {
                 r.finish_recursive();
                 r.let_depth -= 1;
                 r.expr(body);
+                let at = r.at(e.span);
+                r.lets.insert(at, r.scopes.last().unwrap().by_name.clone());
             }),
             AssumeProve { .. } => {
                 self.assertion(e);
             }
-            Label { label, body } => {
-                // `lab(x) :: e`: the arguments are bound variables in scope; the label is not a name.
-                if let Apply { args, .. } = &label.kind {
-                    args.iter().for_each(|a| self.lenient_arg(a));
-                }
-                self.expr(body);
-            }
+            Label { label, body } => self.label(label, body),
             Lambda { params, body } => {
                 self.report(Code::LambdaAsExpression, e.span, "LAMBDA used where an expression is required".into());
                 self.lambda(params, body);
@@ -982,13 +1052,17 @@ impl<'s> Resolver<'s> {
     // ---------- proofs ----------
     /// An expression or `ASSUME ... PROVE ...`. Returns the scope holding its `NEW` symbols,
     /// which are visible in the proof.
-    fn assertion(&mut self, e: &Expr) -> Scope {
+    fn assertion(&mut self, e: &'s Expr) -> Scope {
         let ExprKind::AssumeProve { assumes, goal } = &e.kind else {
             self.expr(e);
             return Scope::default();
         };
         self.scopes.push(Scope::default());
+        self.assume_depths.push(false);
         for a in assumes {
+            if self.assume_depths.len() == 1 {
+                self.goal_after_new = self.assume_depths[0];
+            }
             match a {
                 Assume::Fact(x) => self.expr(x),
                 Assume::New { kind, decl, domain } => {
@@ -1001,21 +1075,32 @@ impl<'s> Resolver<'s> {
                         _ => SymbolKind::NewConstant,
                     };
                     self.declare_op(decl, kind);
+                    *self.assume_depths.last_mut().unwrap() = true;
                 }
             }
         }
+        if self.assume_depths.len() == 1 {
+            self.goal_after_new = self.assume_depths[0];
+        }
         self.expr(goal);
+        self.assume_depths.pop();
         self.scopes.pop().unwrap()
     }
 
-    fn clause(&mut self, c: &ByClause, hide: bool) {
+    fn clause(&mut self, c: &'s ByClause, hide: bool) {
+        for m in c.fact_modules.iter().chain(&c.def_modules) {
+            if let Some(id) = self.lookup(&module_key(m)) {
+                self.refer(m.span, id);
+            } else if !self.external.contains_key(&m.text) && self.spec.files[self.file].module.name != *m {
+                self.report(Code::ModuleNotImported, m.span, format!("cannot find module `{m}`"));
+            }
+        }
         for f in &c.facts {
             match &f.kind {
                 ExprKind::Ident(s) if !is_operator_symbol(s) => {
                     self.reference(&[(s, None)], f.span, Use::Fact)
                 }
-                ExprKind::Apply { name, args } => self.reference(&[(name, Some(args))], f.span, Use::Fact),
-                ExprKind::Qualified(segs) => self.reference(&segments(segs), f.span, Use::Fact),
+                ExprKind::Qualified(segs) if segs.last().is_some_and(|s| s.args.is_none() || s.name.is_empty()) => self.reference(&segments(segs), f.span, Use::Fact),
                 _ => self.expr(f),
             }
             let kind = self.symbol_of(f).map(|s| class(s.kind));
@@ -1033,12 +1118,16 @@ impl<'s> Resolver<'s> {
                 }
                 Some((id, _)) if self.define_steps.contains(&id) => self.refer(d.span, id),
                 Some(_) => self.report(Code::UndefinedSymbol, d.span, format!("`{name}` is not a definition")),
-                None => self.undefined(&name, d.span),
+                // `Op!1!g` names a definition in a LET.
+                None => {
+                    let segs: Vec<Part> = d.text.split('!').map(|part| (part, None)).collect();
+                    self.reference(&segs, d.span, Use::Definition);
+                }
             }
         }
     }
 
-    fn proof(&mut self, p: &Proof) {
+    fn proof(&mut self, p: &'s Proof) {
         let steps = match p {
             Proof::Obvious | Proof::Omitted => return,
             Proof::By(c) => return self.clause(c, false),
@@ -1059,7 +1148,7 @@ impl<'s> Resolver<'s> {
     }
 
     /// Returns whether the next step may start with `@`.
-    fn step(&mut self, s: &Step, level: i64, chain: bool) -> bool {
+    fn step(&mut self, s: &'s Step, level: i64, chain: bool) -> bool {
         let name = s.label.as_ref().map(|l| format!("<{level}>{l}"));
         if name.is_some() && s.level.parse::<i64>().is_err() {
             self.report(Code::NamedImplicitStep, s.span, "`<*>` and `<+>` steps cannot be named".into());
@@ -1067,32 +1156,40 @@ impl<'s> Resolver<'s> {
         let mut assumed = Scope::default();
         let mut picked = None;
         let mut chains = false;
+        let mut goal = None;
+        if name.is_some() {
+            self.label_scopes.push(LabelScope::default());
+        }
         match &s.kind {
             StepKind::Qed => {}
-            StepKind::Suffices(e) => assumed = self.assertion(e),
+            StepKind::Suffices(e) => (assumed, goal) = self.goal(e, name.is_some(), true),
             StepKind::Assert(e) => {
                 let starts_with_at = matches!(&e.kind, ExprKind::Infix { lhs, .. } if lhs.kind == ExprKind::At);
                 chains = matches!(e.kind, ExprKind::Infix { .. });
                 let given = (chain && starts_with_at) as usize;
                 self.except_depth += given;
-                assumed = self.assertion(e);
+                (assumed, goal) = self.goal(e, name.is_some(), false);
                 self.except_depth -= given;
             }
             StepKind::Case(e) | StepKind::Have(e) => self.expr(e),
             StepKind::Pick { bounds, body } => {
                 self.scopes.push(Scope::default());
-                self.bounds(bounds);
-                self.expr(body);
+                let variables = self.bounds(bounds);
+                self.binding(&variables, body);
                 picked = self.scopes.pop();
             }
-            StepKind::Take(bounds) => self.bounds(bounds),
+            StepKind::Take(bounds) => {
+                self.bounds(bounds);
+            }
             StepKind::Witness(es) => self.exprs(es),
             StepKind::Use(c) => self.clause(c, false),
             StepKind::Hide(c) => self.clause(c, true),
             StepKind::Define(us) => us.iter().for_each(|u| self.definition(u, false)),
         }
         if let Some(n) = name {
+            let labels = self.label_scopes.pop().unwrap().into_labels();
             let id = self.new_symbol(&n, SymbolKind::Step, vec![], Some(s.span));
+            self.define_step(id, &s.kind, goal, labels);
             if matches!(s.kind, StepKind::Define(_)) {
                 self.define_steps.insert(id);
             }
@@ -1120,6 +1217,7 @@ impl<'s> Resolver<'s> {
             self.proof(p);
             self.scopes.pop();
         }
+        self.end_proof(goal);
         if suffices {
             self.scopes.push(assumed);
         }
@@ -1130,7 +1228,7 @@ impl<'s> Resolver<'s> {
     }
 }
 
-fn segments(segs: &[Segment]) -> Vec<(&str, Args<'_>)> {
+fn segments(segs: &[Segment]) -> Vec<Part<'_>> {
     segs.iter().map(|s| (s.name.text.as_str(), s.args.as_deref())).collect()
 }
 

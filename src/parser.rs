@@ -122,7 +122,15 @@ impl Parser {
         matches!(self.tok_at(n), Tok::Ident(_))
     }
     fn is_field_at(&self, n: usize) -> bool {
-        matches!(self.tok_at(n), Tok::Ident(_))
+        matches!(self.tok_at(n), Tok::Ident(_) | Tok::Kw(_)) || self.is_sym_at(n, "_")
+    }
+    /// A field or module name, which may be a keyword: `r.THEN`, `[r EXCEPT !.NEW = 0]`.
+    fn field_name(&mut self) -> PResult<Name> {
+        match self.tok().clone() {
+            Tok::Kw(k) => Ok(self.name_here(k.to_string())),
+            Tok::Sym(s) if s == "_" => Ok(self.name_here(s)),
+            _ => self.expect_ident(),
+        }
     }
     /// Subscript after `]_` / `>>_`: any primary except a number or string literal.
     fn parse_subscript_primary(&mut self) -> PResult<Expr> {
@@ -134,9 +142,12 @@ impl Parser {
     /// Name following `!` in an instance-qualified reference: `A!B`, `A!1`, `A!+`, `A!:`.
     fn is_qual_name_at(&self, n: usize) -> bool {
         match self.tok_at(n) {
-            Tok::Ident(_) | Tok::Number(_) => true,
+            Tok::Ident(_) => true,
+            Tok::Number(n) => !n.contains('.'),
+            Tok::Kw(k) => ops::prefix(k).is_some(),
             Tok::Sym(s) => {
                 matches!(s.as_str(), ":" | "<<" | ">>" | "@" | "(")
+                    || s == "-."
                     || ops::infix(s).is_some()
                     || ops::prefix(s).is_some()
                     || ops::postfix(s).is_some()
@@ -147,6 +158,7 @@ impl Parser {
     fn take_name(&mut self) -> PResult<Name> {
         match self.tok().clone() {
             Tok::Ident(n) | Tok::Number(n) | Tok::Sym(n) => Ok(self.name_here(n)),
+            Tok::Kw(k) => Ok(self.name_here(k.to_string())),
             _ => self.expected("a name"),
         }
     }
@@ -346,7 +358,7 @@ impl Parser {
                 e = Expr { kind, span: self.span_from(start) };
             } else if self.is_sym(".") && self.is_field_at(1) {
                 self.advance();
-                let name = self.take_name()?.text;
+                let name = self.field_name()?.text;
                 let kind = ExprKind::Field { base: Box::new(e), name };
                 e = Expr { kind, span: self.span_from(start) };
             } else {
@@ -401,18 +413,17 @@ impl Parser {
                     self.advance();
                     Ok(ExprKind::At)
                 }
-                "<" if self.at_step_header() => self.parse_step_ref(),
+                "<" if self.at_step_header() => self.parse_name_ref(true),
                 "\\A" | "\\E" | "\\AA" | "\\EE" => self.parse_quant(&s),
                 _ if ops::infix(&s).map_or(false, |i| i.canon == "/\\" || i.canon == "\\/") => {
                     self.parse_junction()
                 }
-                // SANY accepts an infix/postfix operator symbol (or `-.`) as an operand
-                // (an operator used as a value, e.g. `Op == +`); prefix operators need an argument.
+                // SANY treats an infix/postfix operator symbol (or `-.`) in operand position as a
+                // name: `Op == +`, `+(1, 2)`. Prefix operators need an argument.
                 _ if (ops::infix(&s).is_some() || ops::postfix(&s).is_some()) && ops::prefix(&s).is_none()
                     || s == "-." =>
                 {
-                    self.advance();
-                    Ok(ExprKind::Ident(s))
+                    self.parse_name_ref(true)
                 }
                 _ => self.expected("an expression"),
             },
@@ -443,6 +454,7 @@ impl Parser {
         if let Some(s) = sym {
             let is_op = ops::infix(&s).is_some() || ops::prefix(&s).is_some() || ops::postfix(&s).is_some();
             if is_op && (self.is_sym_at(1, ",") || self.is_sym_at(1, ")")) {
+                self.reject_product(&s)?;
                 return self.spanned(|p| {
                     p.advance();
                     Ok(ExprKind::Ident(s))
@@ -453,6 +465,14 @@ impl Parser {
             return self.parse_expr();
         }
         self.spanned(Self::parse_lambda)
+    }
+
+    /// `A \X B \X C` is not made of binary operators, so `\X` cannot be passed as one.
+    fn reject_product(&self, op: &str) -> PResult<()> {
+        if ops::infix(op).is_some_and(|i| i.canon == "\\X") {
+            return Err(self.error_here(format!("`{op}` cannot be used as an operator argument")));
+        }
+        Ok(())
     }
 
     fn parse_args(&mut self) -> PResult<Vec<Expr>> {
@@ -471,14 +491,20 @@ impl Parser {
         loop {
             // `A!(x, y)`: an argument list on its own is a segment with an empty name
             let args_only = !segs.is_empty() && self.is_sym("(");
+            // `F!1`, `F!<<`: a position takes no arguments
+            let position = matches!(self.tok(), Tok::Number(_)) || [":", "<<", ">>", "@"].iter().any(|t| self.is_sym(t));
             let name = if args_only {
                 Name { text: String::new(), span: Span { start: self.start(), end: self.start() } }
-            } else if segs.is_empty() {
-                self.expect_ident()?
-            } else {
+            } else if !segs.is_empty() {
                 self.take_name()?
+            } else if self.at_step_header() {
+                self.parse_step_ref()?
+            } else if matches!(self.tok(), Tok::Sym(_)) {
+                self.take_name()?
+            } else {
+                self.expect_ident()?
             };
-            let args = if (args_only || allow_args) && self.is_sym("(") && !self.at_boundary() {
+            let args = if (args_only || allow_args && !position) && self.is_sym("(") && !self.at_boundary() {
                 Some(self.parse_args()?)
             } else {
                 None
@@ -504,7 +530,9 @@ impl Parser {
     fn is_label(e: &Expr) -> bool {
         match &e.kind {
             ExprKind::Ident(_) => true,
-            ExprKind::Apply { args, .. } => args.iter().all(|a| matches!(a.kind, ExprKind::Ident(_))),
+            ExprKind::Apply { args, .. } => args.iter().all(|a| {
+                matches!(&a.kind, ExprKind::Ident(s) if ops::infix(s).or(ops::prefix(s)).or(ops::postfix(s)).is_none())
+            }),
             _ => false,
         }
     }
@@ -635,7 +663,8 @@ impl Parser {
     fn parse_fields(&mut self, sep: &str) -> PResult<Vec<(String, Expr)>> {
         let mut v = Vec::new();
         loop {
-            let n = self.expect_ident()?;
+            // Like SANY: only the first field of a record constructor may be a keyword.
+            let n = if v.is_empty() { self.field_name()? } else { self.expect_ident()? };
             self.expect_sym(sep)?;
             v.push((n.text, self.parse_expr()?));
             if self.is_sym(",") {
@@ -650,7 +679,7 @@ impl Parser {
 
     fn parse_bracket(&mut self) -> PResult<ExprKind> {
         self.expect_sym("[")?;
-        if self.is_ident_at(0) && self.is_sym_at(1, "|->") {
+        if self.is_field_at(0) && self.is_sym_at(1, "|->") {
             return Ok(ExprKind::Record(self.parse_fields("|->")?));
         }
         if self.is_ident_at(0) && self.is_sym_at(1, ":") {
@@ -695,7 +724,7 @@ impl Parser {
             loop {
                 if self.is_sym(".") {
                     self.advance();
-                    path.push(PathElem::Field(self.expect_ident()?.text));
+                    path.push(PathElem::Field(self.field_name()?.text));
                 } else if self.is_sym("[") {
                     self.advance();
                     let mut a = vec![self.parse_expr()?];
@@ -994,6 +1023,7 @@ impl Parser {
         } else if ops::infix(&op).is_none() {
             return self.parse_expr();
         }
+        self.reject_product(&op)?;
         self.spanned(|p| {
             p.advance();
             Ok(ExprKind::Ident(op))
@@ -1157,24 +1187,25 @@ impl Parser {
             }
             _ => None,
         };
-        let name = self.expect_ident()?;
-        let arity = if self.is_sym("(") { self.parse_arity()? } else { 0 };
-        let domain = if self.is_sym("\\in") {
+        let decl = if kind.as_deref() == Some("VARIABLE") {
+            Self::plain(self.expect_ident()?)
+        } else {
+            self.parse_one_decl()?
+        };
+        let constant = matches!(kind.as_deref(), None | Some("CONSTANT"));
+        let domain = if constant && decl.arity == 0 && self.is_sym("\\in") {
             self.advance();
             Some(self.parse_expr()?)
         } else {
             None
         };
-        Ok(Assume::New { kind, decl: OpDecl { name, arity, fixity: Fixity::Plain }, domain })
+        Ok(Assume::New { kind, decl, domain })
     }
 
     fn parse_def_name(&mut self) -> PResult<Name> {
         // A step that makes definitions: `DEF <1>2`.
         if self.at_step_header() {
-            let step = self.parse_fact()?;
-            if let ExprKind::Ident(text) = step.kind {
-                return Ok(Name { text, span: step.span });
-            }
+            return self.parse_step_ref();
         }
         let mut name = match self.tok().clone() {
             Tok::Ident(n) => self.name_here(n),
@@ -1193,37 +1224,29 @@ impl Parser {
         Ok(name)
     }
 
-    fn parse_fact(&mut self) -> PResult<Expr> {
-        if self.at_step_header() {
-            return self.spanned(Self::parse_step_ref);
-        }
-        self.parse_expr()
-    }
-
     /// A step number used as an expression (`BY <1>2`, `x <=> <4>4`); only legal inside a proof.
-    fn parse_step_ref(&mut self) -> PResult<ExprKind> {
-        {
-            let (level, has_label, has_dot) = self.header_shape();
-            let d = self.proof_depth();
-            let level_known = d >= 0 && self.proof_stack[d as usize] >= 0;
-            if has_dot || !has_label && level != "*" {
-                return self.expected("a fact");
-            }
-            if !level_known && d <= 0 {
-                return Err(self.error_here("step number used outside a proof".into()));
-            }
-            if level == "+" {
-                return Err(self.error_here("`<+>` step number used in an expression".into()));
-            }
-            self.advance();
-            self.advance();
-            self.advance();
-            let mut text = format!("<{level}>");
-            if has_label {
-                text.push_str(&self.take_name()?);
-            }
-            Ok(ExprKind::Ident(text))
+    fn parse_step_ref(&mut self) -> PResult<Name> {
+        let start = self.start();
+        let (level, has_label, has_dot) = self.header_shape();
+        let d = self.proof_depth();
+        let level_known = d >= 0 && self.proof_stack[d as usize] >= 0;
+        if has_dot || !has_label && level != "*" {
+            return self.expected("a fact");
         }
+        if !level_known && d <= 0 {
+            return Err(self.error_here("step number used outside a proof".into()));
+        }
+        if level == "+" {
+            return Err(self.error_here("`<+>` step number used in an expression".into()));
+        }
+        self.advance();
+        self.advance();
+        self.advance();
+        let mut text = format!("<{level}>");
+        if has_label {
+            text.push_str(&self.take_name()?);
+        }
+        Ok(Name { text, span: self.span_from(start) })
     }
 
     fn fact_starts(&self) -> bool {
@@ -1250,24 +1273,42 @@ impl Parser {
             self.advance();
             only = true;
         }
-        let mut facts = Vec::new();
+        let (mut facts, mut fact_modules) = (Vec::new(), Vec::new());
         if self.fact_starts() {
-            facts.push(self.parse_fact()?);
-            while self.is_sym(",") {
+            loop {
+                match self.parse_module_ref()? {
+                    Some(m) => fact_modules.push(m),
+                    None => facts.push(self.parse_expr()?),
+                }
+                if !self.is_sym(",") {
+                    break;
+                }
                 self.advance();
-                facts.push(self.parse_fact()?);
             }
         }
-        let mut defs = Vec::new();
+        let (mut defs, mut def_modules) = (Vec::new(), Vec::new());
         if self.is_kw("DEF") || self.is_kw("DEFS") {
-            self.advance();
-            defs.push(self.parse_def_name()?);
-            while self.is_sym(",") {
-                self.advance();
-                defs.push(self.parse_def_name()?);
+            loop {
+                self.advance(); // DEF or `,`
+                match self.parse_module_ref()? {
+                    Some(m) => def_modules.push(m),
+                    None => defs.push(self.parse_def_name()?),
+                }
+                if !self.is_sym(",") {
+                    break;
+                }
             }
         }
-        Ok(ByClause { only, facts, defs })
+        Ok(ByClause { only, facts, fact_modules, defs, def_modules })
+    }
+
+    /// `MODULE M` in the lists of `BY`, `USE` and `HIDE`.
+    fn parse_module_ref(&mut self) -> PResult<Option<Name>> {
+        if !self.is_kw("MODULE") {
+            return Ok(None);
+        }
+        self.advance();
+        self.expect_ident().map(Some)
     }
 
     /// SANY `Proof()`: pushes a proof level, parses a terminal proof or a step list ending in QED.
@@ -1408,7 +1449,11 @@ impl Parser {
                 // a definition written directly as a step: `<1> P(b) == ...`
                 if self.is_ident_at(0) || self.prefix_decl_lex().is_some() {
                     if let Some(def) = self.attempt(|p| p.unit(|p| p.parse_definition(false))) {
-                        return Ok(StepKind::Define(vec![def]));
+                        let mut defs = vec![def];
+                        while self.starts_definition() && !self.is_kw("RECURSIVE") {
+                            defs.push(self.parse_nested_def()?);
+                        }
+                        return Ok(StepKind::Define(defs));
                     }
                 }
                 StepKind::Assert(self.parse_assertion()?)
@@ -1418,7 +1463,7 @@ impl Parser {
 
     fn parse_instance_body(&mut self) -> PResult<Instance> {
         self.expect_kw("INSTANCE")?;
-        let module = self.expect_ident()?;
+        let module = self.field_name()?;
         let mut subs = Vec::new();
         if self.is_kw("WITH") {
             self.advance();
@@ -1574,7 +1619,7 @@ impl Parser {
         }
         self.advance();
         self.expect_kw("MODULE")?;
-        let name = self.expect_ident()?;
+        let name = self.field_name()?;
         if !matches!(self.tok(), Tok::Sep) {
             return self.expected("`----` after the module name");
         }
@@ -1582,10 +1627,10 @@ impl Parser {
         let mut extends = Vec::new();
         if self.is_kw("EXTENDS") {
             self.advance();
-            extends.push(self.expect_ident()?);
+            extends.push(self.field_name()?);
             while self.is_sym(",") {
                 self.advance();
-                extends.push(self.expect_ident()?);
+                extends.push(self.field_name()?);
             }
         }
         let mut units = Vec::new();

@@ -155,7 +155,7 @@ fn proofs() {
 
 #[test]
 fn nested_assume_prove() {
-    let body = "THEOREM ASSUME NEW P(_), VARIABLE v, ASSUME NEW n \\in {}, P(n) PROVE P(v), l :: ASSUME TRUE PROVE TRUE\nPROVE P(1)";
+    let body = "THEOREM T == ASSUME NEW P(_), VARIABLE v, ASSUME NEW n \\in {}, P(n) PROVE P(v), l :: ASSUME TRUE PROVE TRUE\nPROVE P(1)";
     assert_eq!(codes(body), []);
     let printed = load(&module(body)).root().module.to_string();
     assert_eq!(parse_module(&printed).unwrap().to_string(), printed);

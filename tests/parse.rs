@@ -382,3 +382,80 @@ fn operators_as_instance_substitutions() {
     assert_eq!(value("SUBSET S").1, 1);
     assert_eq!(value("SUBSET S").0, "SUBSET S");
 }
+
+/// A module with these units, which must survive printing and parsing again.
+fn units(body: &str) -> Vec<Unit> {
+    let parse = |src: &str| parse_module(src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+    let m = parse(&format!("---- MODULE M ----\n{body}\n===="));
+    assert_eq!(parse(&m.to_string()), m);
+    m.units
+}
+
+fn rejects(body: &str) {
+    assert!(parse_module(&format!("---- MODULE M ----\n{body}\n====")).is_err(), "{body}");
+}
+
+#[test]
+fn quantifier_and_punctuation_synonyms() {
+    assert_eq!(e("\\forall x \\in S : \\exists y : x = y"), e("\\A x \\in S : \\E y : x = y"));
+    assert_eq!(e("∀ x ∈ S : ∃ y : x = y"), e("\\A x \\in S : \\E y : x = y"));
+    assert_eq!(e("[x ∈ S ↦ ⟨x, 1⟩]"), e("[x \\in S |-> <<x, 1>>]"));
+    assert_eq!(e("⟨x' = 1⟩_⟨x, y⟩"), e("<<x' = 1>>_<<x, y>>"));
+    assert_eq!(units("A ≜ [S → T]\nI ≜ INSTANCE N WITH x ← 1"), units("A == [S -> T]\nI == INSTANCE N WITH x <- 1"));
+    assert_eq!(e("ℕ \\cup S").to_string(), "ℕ \\cup S");
+    assert!(parse_module_with("---- MODULE M ----\nA ≜ 1\n====", Dialect::Sany2024).is_err());
+}
+
+#[test]
+fn operators_applied_like_names() {
+    assert_eq!(show("+(4, 6)"), "+(4, 6)");
+    assert_eq!(show("1 * -.(4)"), "1 * -.(4)");
+    assert_eq!(show("I!+(1, 2) = I!-.(3)"), "I!+(1, 2) = I!-.(3)");
+    assert_eq!(show("Op!+(1, 2)!<<!lab(3)!(4)!@"), "Op!+(1, 2)!<<!lab(3)!(4)!@");
+    assert_eq!(show("- -.(4)"), "- -.(4)");
+    fails("-(4, 6)");
+    fails("F!1(2)"); // a position takes no arguments
+    fails("F!1.2");
+    fails("F(\\X)");
+    fails("lab(+) :: 1");
+}
+
+#[test]
+fn keywords_as_field_names() {
+    assert_eq!(show("r.THEN.SF_"), "r.THEN.SF_");
+    assert_eq!(show("[r EXCEPT !.NEW = 0]"), "[r EXCEPT !.NEW = 0]");
+    assert_eq!(show("[THEN |-> 1, a |-> 2]"), "[THEN |-> 1, a |-> 2]");
+    // like SANY, only in these places
+    fails("[a |-> 1, THEN |-> 2]");
+    fails("[THEN : S]");
+}
+
+#[test]
+fn step_numbers_with_selectors() {
+    units("THEOREM TRUE\n<1>1 TRUE\n<1>2 ASSUME <1>1!1!(x) PROVE <1>1!2 + 1\n<1>3 QED BY <1>1!2, <1>2!1!<< /\\ TRUE, <1>1");
+}
+
+#[test]
+fn definitions_without_define() {
+    let u = units("THEOREM TRUE\n<1> A == 1\n  f[x \\in S] == x\n  a \\prec b == a\n<1> QED");
+    let UnitKind::Theorem { proof: Some(Proof::Steps(steps)), .. } = &u[0].kind else { panic!() };
+    assert!(matches!(&steps[0].kind, StepKind::Define(defs) if defs.len() == 3));
+}
+
+#[test]
+fn modules_in_by_and_use() {
+    let u = units("USE MODULE N, TRUE DEF MODULE K, A\nTHEOREM TRUE BY MODULE N DEFS MODULE K");
+    let UnitKind::Use { clause, .. } = &u[0].kind else { panic!() };
+    let names = |v: &[Name]| v.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    assert_eq!((names(&clause.fact_modules), names(&clause.def_modules)), (vec!["N".to_string()], vec!["K".to_string()]));
+    assert_eq!((clause.facts.len(), names(&clause.defs)), (1, vec!["A".to_string()]));
+    rejects("USE MODULE NEW");
+}
+
+#[test]
+fn operators_declared_in_assume() {
+    units("THEOREM ASSUME NEW STATE _+_, ACTION -._, NEW _^#, NEW F(_, _), NEW x \\in S, VARIABLE v PROVE TRUE");
+    rejects("THEOREM ASSUME NEW F(_) \\in S PROVE TRUE");
+    rejects("THEOREM ASSUME NEW STATE x \\in S PROVE TRUE");
+    rejects("THEOREM ASSUME VARIABLE F(_) PROVE TRUE");
+}
