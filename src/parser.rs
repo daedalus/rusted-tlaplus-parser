@@ -6,6 +6,7 @@
 //!   `\/` in operand position opens a list at its column, and any token at or
 //!   left of that column ends the current item.
 use crate::ast::*;
+use crate::deep::{deeper, MAX_NESTING};
 use crate::lexer::{tokenize_with, Tok, Token};
 use crate::ops;
 use std::fmt;
@@ -48,6 +49,10 @@ pub struct Parser {
     proof_stack: Vec<i64>,
     /// Last operator token consumed (SANY's `lastOp`), used by the label rule.
     last_op: Option<ops::OpInfo>,
+    /// Number of enclosing calls to `nested`.
+    nesting: usize,
+    /// At least the height of the tallest tree parsed since the innermost of these calls began.
+    height: usize,
 }
 
 fn describe(t: &Tok) -> String {
@@ -66,7 +71,16 @@ fn describe(t: &Tok) -> String {
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Self {
-        Parser { toks, pos: 0, jstack: Vec::new(), dialect: ops::Dialect::default(), proof_stack: Vec::new(), last_op: None }
+        Parser {
+            toks,
+            pos: 0,
+            jstack: Vec::new(),
+            dialect: ops::Dialect::default(),
+            proof_stack: Vec::new(),
+            last_op: None,
+            nesting: 0,
+            height: 0,
+        }
     }
 
     pub fn with_dialect(mut self, dialect: ops::Dialect) -> Self {
@@ -137,7 +151,7 @@ impl Parser {
         if matches!(self.tok(), Tok::Number(_) | Tok::Str(_)) {
             return self.expected("a subscript (identifier, tuple, set, record or parenthesised expression)");
         }
-        self.parse_primary()
+        self.nested(Self::parse_primary)
     }
     /// Name following `!` in an instance-qualified reference: `A!B`, `A!1`, `A!+`, `A!:`.
     fn is_qual_name_at(&self, n: usize) -> bool {
@@ -199,13 +213,42 @@ impl Parser {
     fn at_boundary(&self) -> bool {
         matches!(self.jstack.last(), Some(&c) if self.cur().layout_col <= c)
     }
+    /// Parses something that can contain itself, with enough stack.
+    fn nested<T: Send>(&mut self, f: impl FnOnce(&mut Self) -> PResult<T> + Send) -> PResult<T> {
+        if self.nesting >= MAX_NESTING {
+            return Err(self.too_deep());
+        }
+        let before = std::mem::take(&mut self.height);
+        self.nesting += 1;
+        let result = deeper(|| f(self));
+        self.nesting -= 1;
+        self.raise()?;
+        self.height = self.height.max(before);
+        result
+    }
+
+    /// Notes that what was parsed last is now inside another node. This matters for `1 + 1 + ...`,
+    /// which makes a deep tree without recursion.
+    fn raise(&mut self) -> PResult<()> {
+        self.height += 1;
+        if self.height > MAX_NESTING {
+            return Err(self.too_deep());
+        }
+        Ok(())
+    }
+
+    fn too_deep(&self) -> ParseError {
+        self.error_here(format!("nested more than {MAX_NESTING} levels deep"))
+    }
+
     fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> PResult<T>) -> Option<T> {
-        let (pos, jl) = (self.pos, self.jstack.len());
+        let (pos, jl, height) = (self.pos, self.jstack.len(), self.height);
         match f(self) {
             Ok(v) => Some(v),
             Err(_) => {
                 self.pos = pos;
                 self.jstack.truncate(jl);
+                self.height = height;
                 None
             }
         }
@@ -230,6 +273,10 @@ impl Parser {
     }
 
     fn parse_bp(&mut self, ctx: Option<&Ctx>) -> PResult<Expr> {
+        self.nested(|p| p.parse_operators(ctx))
+    }
+
+    fn parse_operators(&mut self, ctx: Option<&Ctx>) -> PResult<Expr> {
         let start = self.start();
         let mut left = self.parse_operand(ctx)?;
         loop {
@@ -259,6 +306,7 @@ impl Parser {
                 }
                 let kind = ExprKind::Label { label: Box::new(left), body: Box::new(body) };
                 left = Expr { kind, span: self.span_from(start) };
+                self.raise()?;
                 continue;
             }
             if let Some(info) = ops::postfix(&lex) {
@@ -268,6 +316,7 @@ impl Parser {
                         self.advance();
                         let kind = ExprKind::Postfix { op: lex, arg: Box::new(left) };
                         left = Expr { kind, span: self.span_from(start) };
+                        self.raise()?;
                         // `x'[i]` and `x'.f`: application / selection bind tighter than `'`
                         left = self.parse_postfix_tail(left)?;
                         continue;
@@ -289,6 +338,7 @@ impl Parser {
                         let right = self.parse_bp(Some(&c))?;
                         let kind = ExprKind::Infix { op: lex, lhs: Box::new(left), rhs: Box::new(right) };
                         left = Expr { kind, span: self.span_from(start) };
+                        self.raise()?;
                         continue;
                     }
                     Cmp::Stop => break,
@@ -364,6 +414,7 @@ impl Parser {
             } else {
                 break;
             }
+            self.raise()?;
         }
         Ok(e)
     }
@@ -1151,6 +1202,10 @@ impl Parser {
         if !self.is_kw("ASSUME") {
             return self.parse_expr();
         }
+        self.nested(Self::parse_assume_prove)
+    }
+
+    fn parse_assume_prove(&mut self) -> PResult<Expr> {
         let start = self.start();
         self.advance();
         let mut assumes = vec![self.parse_assume_item()?];
@@ -1317,7 +1372,7 @@ impl Parser {
             return Err(self.error_here("proofs nested too deeply".into()));
         }
         self.proof_stack.push(-1);
-        let r = self.parse_proof_body();
+        let r = self.nested(Self::parse_proof_body);
         self.proof_stack.pop();
         r
     }
@@ -1613,6 +1668,10 @@ impl Parser {
     }
 
     pub fn parse_module(&mut self) -> PResult<Module> {
+        self.nested(Self::parse_module_body)
+    }
+
+    fn parse_module_body(&mut self) -> PResult<Module> {
         let start = self.start();
         if !matches!(self.tok(), Tok::Sep) {
             return self.expected("`---- MODULE`");

@@ -8,14 +8,15 @@
 //!
 //! `docs/SANY_NOTES.md` lists the differences from SANY.
 use crate::ast::*;
+use crate::deep::deeper;
 use crate::diag::{Code, Diagnostic};
 use crate::loader::Spec;
 use crate::resolve::{
-    applies_operator, Location, Resolution, Selected, SelectedParam, Substitution, SymbolId, SymbolKind, Target,
+    applies_operator, strip_parens, Location, Resolution, Selected, SelectedParam, Substitution, SymbolId, SymbolKind, Target,
 };
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display, Formatter};
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub enum Level {
@@ -265,7 +266,7 @@ impl Def {
 /// An operator used as an argument or applied.
 #[derive(Clone)]
 enum Operator {
-    Def(Rc<Def>),
+    Def(Arc<Def>),
     Param { id: SymbolId, arity: usize, level: Level },
 }
 
@@ -292,16 +293,16 @@ struct Checker<'s> {
     out: Levels,
     /// Diagnostics already reported; recursive definitions are checked repeatedly.
     seen: HashSet<(Location, Code)>,
-    defs: HashMap<SymbolId, Rc<Def>>,
+    defs: HashMap<SymbolId, Arc<Def>>,
     recursive: HashSet<SymbolId>,
     /// The symbols made by each `INSTANCE` unit.
     copies: HashMap<Location, Vec<SymbolId>>,
     /// By the place of the module's name.
-    modules: HashMap<Location, Rc<ModuleInfo>>,
+    modules: HashMap<Location, Arc<ModuleInfo>>,
     /// The expressions that selectors pick, once they are checked.
     selected: HashMap<Location, Option<Info>>,
     /// The substitutions of each `INSTANCE` unit, and whether its module is constant.
-    instances: HashMap<Location, Rc<(Substitutions, bool)>>,
+    instances: HashMap<Location, Arc<(Substitutions, bool)>>,
     /// What `@` stands for, innermost last.
     at: Vec<Info>,
     /// Functions whose own definition is being checked, where they act as bound variables.
@@ -375,7 +376,7 @@ impl<'s> Checker<'s> {
             SymbolKind::NewAction => Action,
             SymbolKind::NewTemporal => Temporal,
             _ => {
-                let new = || Rc::new(if s.kind == SymbolKind::Builtin { builtin(&s.name) } else { Def::new(vec![], Info::default()) });
+                let new = || Arc::new(if s.kind == SymbolKind::Builtin { builtin(&s.name) } else { Def::new(vec![], Info::default()) });
                 return Operator::Def(self.defs.entry(id).or_insert_with(new).clone());
             }
         };
@@ -509,7 +510,7 @@ impl<'s> Checker<'s> {
     }
 
     fn construct(&mut self, span: Span, name: &str, max: Level, args: &[Arg]) -> Info {
-        let op = Operator::Def(Rc::new(Def::builtin(Constant, &[(max, true)], true)));
+        let op = Operator::Def(Arc::new(Def::builtin(Constant, &[(max, true)], true)));
         self.apply(span, name, &op, args, &[], &[])
     }
 
@@ -565,7 +566,7 @@ impl<'s> Checker<'s> {
         }
         if let ExprKind::Lambda { params, body } = &e.kind {
             let params = params.iter().filter_map(|p| Some((self.id(p.span)?, 0))).collect();
-            let def = Rc::new(Def::new(params, self.expr(body)));
+            let def = Arc::new(Def::new(params, self.expr(body)));
             return operator_value(Operator::Def(def), e.span);
         }
         match self.operator_at(self.at_span(e.span)) {
@@ -578,7 +579,7 @@ impl<'s> Checker<'s> {
     fn operator_at(&mut self, at: Location) -> Option<Operator> {
         let names = self.names;
         if let Some(s) = names.selection(at) {
-            return Some(Operator::Def(Rc::new(self.selection(s))));
+            return Some(Operator::Def(Arc::new(deeper(|| self.selection(s)))));
         }
         names.symbol_at(at.file, at.span).map(|id| self.operator(id))
     }
@@ -602,18 +603,18 @@ impl<'s> Checker<'s> {
             info
         };
         let mut picked = match &s.target {
-            Target::Expr(at) => Operator::Def(Rc::new(Def::new(vec![], known(self, at)))),
+            Target::Expr(at) => Operator::Def(Arc::new(Def::new(vec![], known(self, at)))),
             Target::Items(items) => {
                 let mut all = Info::default();
                 items.iter().for_each(|at| all.merge(&known(self, at)));
-                Operator::Def(Rc::new(Def::new(vec![], all)))
+                Operator::Def(Arc::new(Def::new(vec![], all)))
             }
-            Target::Symbol(id) => Operator::Def(Rc::new(Def::new(vec![], self.defs.get(id).map_or_else(Info::default, |d| d.body.clone())))),
+            Target::Symbol(id) => Operator::Def(Arc::new(Def::new(vec![], self.defs.get(id).map_or_else(Info::default, |d| d.body.clone())))),
             Target::Lambda { params, body } => {
-                Operator::Def(Rc::new(Def::new(params.iter().map(|p| (*p, 0)).collect(), known(self, body))))
+                Operator::Def(Arc::new(Def::new(params.iter().map(|p| (*p, 0)).collect(), known(self, body))))
             }
-            Target::Operator(at) => self.operator_at(*at).unwrap_or_else(|| Operator::Def(Rc::new(Def::new(vec![], Info::default())))),
-            Target::Other => Operator::Def(Rc::new(Def::new(vec![], Info::default()))),
+            Target::Operator(at) => self.operator_at(*at).unwrap_or_else(|| Operator::Def(Arc::new(Def::new(vec![], Info::default())))),
+            Target::Other => Operator::Def(Arc::new(Def::new(vec![], Info::default()))),
         };
         for unit in s.instances.iter().rev() {
             let Some(instance) = self.instances.get(unit).cloned() else { continue };
@@ -626,7 +627,7 @@ impl<'s> Checker<'s> {
                 // Built-in operators have no parameters to replace.
                 Operator::Def(d) if d.params.len() < d.max.len() => Operator::Def(d),
                 Operator::Def(d) => {
-                    Operator::Def(Rc::new(Def::new(d.params.clone(), self.substitute(&d.body, subs, *constant_module))))
+                    Operator::Def(Arc::new(Def::new(d.params.clone(), self.substitute(&d.body, subs, *constant_module))))
                 }
             };
         }
@@ -653,7 +654,7 @@ impl<'s> Checker<'s> {
     }
 
     fn expr(&mut self, e: &Expr) -> Info {
-        let info = self.expr_info(e);
+        let info = deeper(|| self.expr_info(e));
         let at = self.at_span(e.span);
         self.out.exprs.insert(at, info.level);
         if let Some(known) = self.selected.get_mut(&at) {
@@ -681,7 +682,7 @@ impl<'s> Checker<'s> {
         let ranges = self.args(bounds.iter().flat_map(|b| &b.domain));
         let bound = self.bound_ids(bounds.iter().flat_map(|b| &b.names));
         let args = self.args(body);
-        let op = Operator::Def(Rc::new(Def::builtin(level, &[max], false)));
+        let op = Operator::Def(Arc::new(Def::builtin(level, &[max], false)));
         self.apply(span, name, &op, &args, &ranges, &bound)
     }
 
@@ -689,7 +690,7 @@ impl<'s> Checker<'s> {
         let ranges = self.args(domain);
         let bound = self.bound_ids([var]);
         let args = [self.arg(body)];
-        let op = Operator::Def(Rc::new(Def::builtin(Constant, &[ACT], false)));
+        let op = Operator::Def(Arc::new(Def::builtin(Constant, &[ACT], false)));
         self.apply(span, name, &op, &args, &ranges, &bound)
     }
 
@@ -780,7 +781,7 @@ impl<'s> Checker<'s> {
 
     fn special(&mut self, span: Span, name: &str, level: Level, args: &[Arg], max: &[Level]) -> Info {
         let max: Vec<(Level, bool)> = max.iter().map(|l| (*l, false)).collect();
-        let op = Operator::Def(Rc::new(Def::builtin(level, &max, false)));
+        let op = Operator::Def(Arc::new(Def::builtin(level, &max, false)));
         self.apply(span, name, &op, args, &[], &[])
     }
 
@@ -795,7 +796,7 @@ impl<'s> Checker<'s> {
         let args: Vec<Arg> = args.iter().zip(&def.params).map(|(a, p)| self.operator_arg(a, p.1)).collect();
         let part = |s: &Segment| if s.name.is_empty() { "(...)".to_string() } else { s.name.to_string() };
         let name = segs.iter().map(part).collect::<Vec<_>>().join("!");
-        self.apply(e.span, &name, &Operator::Def(Rc::new(def)), &args, &[], &[])
+        self.apply(e.span, &name, &Operator::Def(Arc::new(def)), &args, &[], &[])
     }
 
     fn except(&mut self, span: Span, base: &Expr, updates: &[(Vec<PathElem>, Expr)]) -> Info {
@@ -927,10 +928,10 @@ impl<'s> Checker<'s> {
                 for &id in &first {
                     let arity = self.names.symbol(id).params.len();
                     self.recursive.insert(id);
-                    self.defs.entry(id).or_insert_with(|| Rc::new(Def::undefined(arity)));
+                    self.defs.entry(id).or_insert_with(|| Arc::new(Def::undefined(arity)));
                 }
                 loop {
-                    let known: Vec<Rc<Def>> = first.iter().map(|id| self.defs[id].clone()).collect();
+                    let known: Vec<Arc<Def>> = first.iter().map(|id| self.defs[id].clone()).collect();
                     let infos: Vec<Info> = units[i..end].iter().map(|u| self.unit(u)).collect();
                     if first.iter().zip(&known).all(|(id, old)| self.defs[id] == *old) {
                         units[i..end].iter().zip(&infos).for_each(|(u, info)| done(self, u, info));
@@ -981,7 +982,7 @@ impl<'s> Checker<'s> {
             }
         }
         let info = def.info.clone();
-        self.defs.insert(id, Rc::new(def));
+        self.defs.insert(id, Arc::new(def));
         info
     }
 
@@ -1002,7 +1003,7 @@ impl<'s> Checker<'s> {
                 if id.is_some() {
                     self.functions.pop();
                 }
-                let op = Operator::Def(Rc::new(Def::builtin(Constant, &[ANY], false)));
+                let op = Operator::Def(Arc::new(Def::builtin(Constant, &[ANY], false)));
                 let info = self.apply(u.span, name, &op, &args, &ranges, &bound);
                 self.define(name, vec![], info)
             }
@@ -1046,6 +1047,10 @@ impl<'s> Checker<'s> {
 
     // ---------- modules ----------
     fn module(&mut self, m: &Module) {
+        deeper(|| self.module_body(m))
+    }
+
+    fn module_body(&mut self, m: &Module) {
         let mut constraints = Info::default();
         let mut theorems = Constant;
         for e in &m.extends {
@@ -1079,10 +1084,10 @@ impl<'s> Checker<'s> {
                 constraints.limit(id, Constant);
             }
         }
-        self.modules.insert(at, Rc::new(ModuleInfo { constraints, constant, theorems }));
+        self.modules.insert(at, Arc::new(ModuleInfo { constraints, constant, theorems }));
     }
 
-    fn find_module(&self, name: &Name) -> Option<Rc<ModuleInfo>> {
+    fn find_module(&self, name: &Name) -> Option<Arc<ModuleInfo>> {
         let at = match self.id(name.span) {
             Some(nested) => self.names.symbol(nested).declared?,
             None => {
@@ -1126,9 +1131,9 @@ impl<'s> Checker<'s> {
             let Some(def) = self.defs.get(&source).cloned() else { continue };
             let body = self.substitute(&def.body, &subs, module.constant);
             let copy = Def::new(params.iter().chain(&def.params).copied().collect(), body);
-            self.defs.insert(id, Rc::new(copy));
+            self.defs.insert(id, Arc::new(copy));
         }
-        self.instances.insert(self.at_span(unit), Rc::new((subs, module.constant)));
+        self.instances.insert(self.at_span(unit), Arc::new((subs, module.constant)));
         out
     }
 
@@ -1252,7 +1257,7 @@ impl<'s> Checker<'s> {
         let mut out = Info::default();
         let mut previous = None;
         for s in steps {
-            let stated = self.step(s, previous.take());
+            let stated = deeper(|| self.step(s, previous.take()));
             if let StepKind::Assert(Expr { kind: ExprKind::Infix { rhs, .. }, .. }) = &s.kind {
                 // `@` at the start of the next step is this right-hand side.
                 previous = Some(self.expr(rhs));
@@ -1307,7 +1312,7 @@ impl<'s> Checker<'s> {
         let at = self.at_span(s.span);
         self.steps.insert(at, out.level);
         if let Some(id) = self.id(s.span) {
-            self.defs.insert(id, Rc::new(Def::new(vec![], out.clone())));
+            self.defs.insert(id, Arc::new(Def::new(vec![], out.clone())));
         }
         if let Some(p) = &s.proof {
             out.merge(&self.proof(p));
@@ -1366,11 +1371,4 @@ fn operator_value(op: Operator, span: Span) -> Arg {
 fn passed<'a>(def: &'a Def, i: usize, args: &'a [Arg], arity: usize) -> impl Iterator<Item = (&'a Arg, usize)> + 'a {
     let pairs = args.iter().enumerate().flat_map(move |(j, a)| (0..arity).map(move |k| (j, a, k)));
     pairs.filter(move |(j, _, k)| def.passes(i, *j, *k)).map(|(_, a, k)| (a, k))
-}
-
-fn strip_parens(e: &Expr) -> &Expr {
-    match &e.kind {
-        ExprKind::Paren(x) => strip_parens(x),
-        _ => e,
-    }
 }

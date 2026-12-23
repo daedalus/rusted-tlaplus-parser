@@ -5,6 +5,7 @@
 //! root file's directory, the directories given with [`Loader::library_dir`], the standard
 //! modules bundled with this crate, and further modules written after the root module in its file.
 use crate::ast::*;
+use crate::deep::deeper;
 use crate::diag::{Code, Diagnostic};
 use crate::ops::Dialect;
 use crate::parser::parse_module_with;
@@ -12,7 +13,7 @@ use crate::visit::{self, Visit};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// The standard modules distributed with the TLA+ tools (MIT licence, see `src/std/LICENSE`).
 const STANDARD: &[(&str, &str)] = &[
@@ -117,11 +118,21 @@ impl Loader {
 
 /// The modules nested in a module, which importers of that module can refer to.
 #[derive(Debug, Default)]
-struct Nested(HashMap<String, Rc<Nested>>);
+struct Nested(HashMap<String, Arc<Nested>>);
+
+impl Drop for Nested {
+    /// Without recursion, unlike the default.
+    fn drop(&mut self) {
+        let mut modules: Vec<_> = self.0.drain().collect();
+        while let Some((_, module)) = modules.pop() {
+            modules.extend(Arc::into_inner(module).into_iter().flat_map(|mut m| std::mem::take(&mut m.0)));
+        }
+    }
+}
 
 enum State {
     Loading,
-    Done(Rc<Nested>),
+    Done(Arc<Nested>),
     Failed,
 }
 
@@ -139,7 +150,7 @@ struct Run<'a> {
 
 impl Run<'_> {
     /// Parses a module and loads what it imports. With `section`, only that part of `text`.
-    fn load(&mut self, path: String, text: String, section: Option<Range<usize>>, name: Option<&str>) -> Option<Rc<Nested>> {
+    fn load(&mut self, path: String, text: String, section: Option<Range<usize>>, name: Option<&str>) -> Option<Arc<Nested>> {
         // Blanking out what precedes the section keeps the positions in it right.
         let padded = section.map(|s| {
             let blank = text[..s.start].bytes().map(|b| if b == b'\n' { '\n' } else { ' ' });
@@ -167,7 +178,7 @@ impl Run<'_> {
         self.state.insert(key.clone(), State::Loading);
         self.chain.push(key.clone());
         let mut imports = Imports { run: self, path: &path, scopes: Vec::new() };
-        let nested = Rc::new(imports.module(&module));
+        let nested = Arc::new(deeper(|| imports.module(&module)));
         self.chain.pop();
         self.state.insert(key, State::Done(nested.clone()));
         self.files.push(SourceFile { path, text, module });
@@ -175,7 +186,7 @@ impl Run<'_> {
     }
 
     /// Makes the external module `name` available, reporting problems at its use in `path`.
-    fn import(&mut self, name: &Name, path: &str) -> Option<Rc<Nested>> {
+    fn import(&mut self, name: &Name, path: &str) -> Option<Arc<Nested>> {
         let fail = |code, message| Diagnostic { code, message, path: path.to_string(), span: Some(name.span) };
         match self.state.get(&name.text) {
             Some(State::Done(nested)) => return Some(nested.clone()),
@@ -277,7 +288,7 @@ impl Imports<'_, '_> {
         self.scopes.pop().unwrap()
     }
 
-    fn lookup(&mut self, name: &Name) -> Option<Rc<Nested>> {
+    fn lookup(&mut self, name: &Name) -> Option<Arc<Nested>> {
         match self.scopes.iter().rev().find_map(|s| s.0.get(&name.text)) {
             Some(nested) => Some(nested.clone()),
             None => self.run.import(name, self.path),
@@ -286,10 +297,14 @@ impl Imports<'_, '_> {
 }
 
 impl Visit for Imports<'_, '_> {
+    fn visit_expr(&mut self, e: &Expr) {
+        deeper(|| visit::walk_expr(self, e))
+    }
+
     fn visit_unit(&mut self, u: &Unit) {
         if let UnitKind::Module(m) = &u.kind {
-            let nested = self.module(m);
-            self.scopes.last_mut().unwrap().0.insert(m.name.text.clone(), Rc::new(nested));
+            let nested = deeper(|| self.module(m));
+            self.scopes.last_mut().unwrap().0.insert(m.name.text.clone(), Arc::new(nested));
         } else {
             visit::walk_unit(self, u);
         }

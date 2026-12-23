@@ -1,5 +1,6 @@
 //! A dependency-free TLA+ parser based on Lamport's *Specifying Systems* grammar.
 pub mod ast;
+mod deep;
 pub mod diag;
 pub mod levels;
 pub mod lexer;
@@ -11,6 +12,7 @@ pub mod unicode;
 pub mod visit;
 
 pub use ast::*;
+pub use deep::MAX_NESTING;
 pub use diag::{Code, Diagnostic, Severity};
 pub use levels::{check_levels, Level, Levels};
 pub use loader::{Loader, SourceFile, Spec};
