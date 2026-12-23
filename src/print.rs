@@ -16,6 +16,8 @@ struct Printer {
     /// Column of the outermost list that ends where the output ends. An operator that comes next
     /// would become part of the last item, unless it is written to the left of this column.
     open_list: Option<usize>,
+    /// The output ends with an operator symbol, which could run into the next token.
+    after_symbol: bool,
 }
 
 impl Printer {
@@ -23,12 +25,24 @@ impl Printer {
         if s.is_empty() {
             return;
         }
+        if std::mem::take(&mut self.after_symbol) && !s.starts_with([' ', '\n', ',']) {
+            self.text(" ");
+        }
         self.out.push_str(s);
         self.col = match s.rfind('\n') {
             Some(i) => s[i + 1..].chars().count(),
             None => self.col + s.chars().count(),
         };
         self.open_list = None;
+    }
+
+    /// The name of an operator, without its operands if it is a symbol. `(+)` is an operator of its
+    /// own and `(*` starts a comment, so symbols are kept apart from what precedes them.
+    fn operator(&mut self, name: &str) {
+        if is_symbol(name) && !self.out.is_empty() && !self.out.ends_with([' ', '\n']) {
+            self.text(" ");
+        }
+        self.text(name);
     }
 
     fn new_line(&mut self, col: usize) {
@@ -55,6 +69,13 @@ impl Printer {
             None => self.text(s),
         }
     }
+}
+
+/// Whether a name consists of punctuation, like `+` and `\\X`. The names of steps, like `<1>a`, do not.
+fn is_symbol(name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let step = name.starts_with('<') && name.ends_with(word);
+    !name.starts_with(word) && !step && !matches!(name, "" | "@" | ":")
 }
 
 /// The leftmost operand in an expression.
@@ -132,13 +153,22 @@ fn pairs<'a, N>(pairs: &'a [(N, Expr)], sep: &'a str) -> Vec<Pair<'a, N>> {
     pairs.iter().map(|(n, e)| Pair(n, sep, e)).collect()
 }
 
+/// `(items)`
+struct Args<'a, T>(&'a [T]);
+
+impl<T: Print> Print for Args<'_, T> {
+    fn print(&self, p: &mut Printer) {
+        put!(p, "(", List(self.0, ", "), ")")
+    }
+}
+
 /// `(items)`, or nothing if there are none.
 struct Params<'a, T>(&'a [T]);
 
 impl<T: Print> Print for Params<'_, T> {
     fn print(&self, p: &mut Printer) {
         if !self.0.is_empty() {
-            put!(p, "(", List(self.0, ", "), ")")
+            Args(self.0).print(p)
         }
     }
 }
@@ -188,10 +218,7 @@ impl Print for PathElem {
 
 impl Print for Segment {
     fn print(&self, p: &mut Printer) {
-        self.name.print(p);
-        if let Some(a) = &self.args {
-            put!(p, "(", List(a, ", "), ")")
-        }
+        put!(p, self.name, self.args.as_ref().map(|a| Args(a)))
     }
 }
 
@@ -213,7 +240,11 @@ impl Print for Expr {
 fn print_expr(e: &Expr, p: &mut Printer) {
     use ExprKind::*;
     match &e.kind {
-        Ident(s) | Number(s) => s.print(p),
+        Ident(s) => {
+            p.operator(s);
+            p.after_symbol = is_symbol(s);
+        }
+        Number(s) => s.print(p),
         Str(s) => {
             let mut text = String::from("\"");
             for c in s.chars() {
@@ -230,8 +261,22 @@ fn print_expr(e: &Expr, p: &mut Printer) {
             put!(p, text, "\"")
         }
         At => p.text("@"),
-        Apply { name, args } => put!(p, name, "(", List(args, ", "), ")"),
-        Qualified(segs) => List(segs, "!").print(p),
+        Apply { name, args } => {
+            p.operator(name);
+            put!(p, "(", List(args, ", "), ")")
+        }
+        Qualified(segs) => {
+            for (i, s) in segs.iter().enumerate() {
+                match i {
+                    0 => p.operator(&s.name),
+                    // `!!` is an operator
+                    _ => put!(p, if s.name.starts_with('!') { "! " } else { "!" }, s.name),
+                }
+                put!(p, s.args.as_ref().map(|a| Args(a)));
+            }
+            let last = segs.last().filter(|s| s.args.is_none());
+            p.after_symbol = last.is_some_and(|s| is_symbol(&s.name));
+        }
         Prefix { op, arg } => {
             // `- -x` must not become `--x`
             let minus = match &first(arg).kind {
@@ -470,7 +515,9 @@ impl Print for Step {
                 StepKind::Define(d) => put!(p, "DEFINE ", List(d, " ")),
             }
             if let Some(proof) = &self.proof {
-                put!(p, " ", proof)
+                // Without `PROOF`, a first step `<*>` would be the next step at this level.
+                let implicit = matches!(proof, Proof::Steps(v) if v.first().is_some_and(|s| s.level == "*"));
+                put!(p, if implicit { " PROOF " } else { " " }, proof)
             }
         })
     }
