@@ -38,11 +38,8 @@ fn every_pass(name: &str, text: &str) {
     let tree = &spec.root().module;
     assert!(tree.clone() == *tree, "{name}");
     assert!(format!("{tree:?}").len() > MAX_NESTING, "{name}");
-    // Printing adds parentheses around nested junction lists.
-    if name != "junctions" {
-        let printed = parse_module(&tree.to_string()).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert!(printed == *tree, "{name}");
-    }
+    let printed = parse_module(&tree.to_string()).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert!(printed == *tree, "{name}");
 }
 
 #[test]
