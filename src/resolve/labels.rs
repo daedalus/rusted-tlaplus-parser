@@ -140,23 +140,19 @@ fn operand(part: &str, count: usize) -> Option<usize> {
     }
 }
 
-/// Parentheses have no node of their own in SANY.
-fn strip(mut e: &Expr) -> &Expr {
-    while let ExprKind::Paren(x) = &e.kind {
-        e = x;
-    }
-    e
-}
-
-/// `A \X B \X C` is a single operator with three operands.
-fn product<'s>(e: &'s Expr, out: &mut Vec<Node<'s>>) {
-    match &e.kind {
-        ExprKind::Infix { op, lhs, rhs } if ops::canonical(op) == "\\times" => {
-            product(lhs, out);
-            out.push(Node::Expr(rhs));
+/// The operands of `A \X B \X C`, which is a single operator with three operands.
+fn product<'s>(mut e: &'s Expr) -> Vec<Node<'s>> {
+    let mut factors = Vec::new();
+    while let ExprKind::Infix { op, lhs, rhs } = &e.kind {
+        if ops::canonical(op) != "\\times" {
+            break;
         }
-        _ => out.push(Node::Expr(e)),
+        factors.push(Node::Expr(rhs));
+        e = lhs;
     }
+    factors.push(Node::Expr(e));
+    factors.reverse();
+    factors
 }
 
 impl<'s> Resolver<'s> {
@@ -381,7 +377,7 @@ impl<'s> Resolver<'s> {
         let (params, args) = (trail.params.iter().map(count).sum::<usize>(), trail.args.len());
         let operator_arity = place.and_then(|p| match p.node {
             Node::Operator(n, _) => Some(n),
-            Node::Expr(e) => match &strip(e).kind {
+            Node::Expr(e) => match &strip_parens(e).kind {
                 ExprKind::Lambda { params, .. } => Some(params.len()),
                 _ => None,
             },
@@ -542,7 +538,7 @@ impl<'s> Resolver<'s> {
     fn parts(&self, place: &mut Place<'s>, instances: &mut Vec<Location>) -> Result<Parts<'s>, Failure> {
         use ExprKind::*;
         let mut goal = None;
-        let e = match place.node {
+        let mut e = match place.node {
             Node::Expr(e) => e,
             Node::Goal { statement, goal: g, .. } => {
                 goal = Some(g);
@@ -552,6 +548,11 @@ impl<'s> Resolver<'s> {
             Node::Binder(bounds, body) => return Ok(self.binder(place.file, bounds, body)),
             Node::Operator(..) | Node::New | Node::Text => return Ok(Parts::None),
         };
+        while let Paren(x) | Label { body: x, .. } | Bracket(x) = &e.kind {
+            e = x;
+            place.node = Node::Expr(e);
+            goal = None;
+        }
         let nodes = |es: &[&'s Expr]| Parts::Args(es.iter().map(|e| Node::Expr(e)).collect());
         let list = |es: &'s [Expr]| Parts::Args(es.iter().map(Node::Expr).collect());
         let at = Location { file: place.file, span: e.span };
@@ -569,11 +570,7 @@ impl<'s> Resolver<'s> {
             Parts::Args(args.into_iter().enumerate().map(node).collect())
         };
         Ok(match &e.kind {
-            Paren(x) | Label { body: x, .. } | Bracket(x) => {
-                place.node = Node::Expr(x);
-                return self.parts(place, instances);
-            }
-            Number(_) | Str(_) | At | Ident(_) => Parts::None,
+            Number(_) | Str(_) | At | Ident(_) | Paren(_) | Label { .. } | Bracket(_) => Parts::None,
             Qualified(_) if self.selections.contains_key(&at) => {
                 let s = &self.selections[&at];
                 match s.place {
@@ -591,9 +588,7 @@ impl<'s> Resolver<'s> {
             Qualified(segs) => applied(segs.iter().flat_map(|s| s.args.iter().flatten()).collect()),
             Prefix { arg, .. } | Postfix { arg, .. } => nodes(&[arg]),
             Infix { op, .. } if ops::canonical(op) == "\\times" => {
-                let mut factors = Vec::new();
-                product(e, &mut factors);
-                Parts::Args(factors)
+                Parts::Args(product(e))
             }
             Infix { lhs, rhs, .. } => nodes(&[lhs, rhs]),
             FnApply { f, args } if args.len() == 1 => nodes(&[f, &args[0]]),
@@ -657,7 +652,7 @@ impl<'s> Resolver<'s> {
                 Node::Goal { statement, whole: false, .. } => (Target::Expr(at(p, statement)), Some(at(p, statement))),
                 Node::Goal { statement, .. } => (Target::Symbol(source), Some(at(p, statement))),
                 Node::Expr(e) => {
-                    let target = match &strip(e).kind {
+                    let target = match &strip_parens(e).kind {
                         ExprKind::Lambda { params, body } => {
                             Target::Lambda { params: self.names(p.file, params), body: at(p, body) }
                         }

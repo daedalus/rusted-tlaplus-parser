@@ -14,6 +14,11 @@ The crate exposes two entry points:
 The AST is defined in `src/ast.rs` and implements `Display`, so any parsed module
 pretty-prints back to the same TLA+ text.
 
+Input nested more than `MAX_NESTING` (3,000) levels deep is rejected with an error. Up to there,
+the parser, the checks, and printing, cloning, comparing and dropping the AST work on a thread with
+2 MiB of stack; they continue on extra threads when needed. Each operator of `a + b + c + ...`
+counts as a level, the items of a list do not. Your own `Visit` implementations recurse on your stack.
+
 ## Features
 
 - Full recursive-descent / Pratt parser for TLA+ expressions.

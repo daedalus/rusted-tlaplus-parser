@@ -5,6 +5,7 @@
 //! Labels and subexpression selectors (`Op!lab`, `Op!1!2`) are resolved too. See
 //! [`crate::levels`] for what comes next.
 use crate::ast::*;
+use crate::deep::deeper;
 use crate::diag::{Code, Diagnostic};
 use crate::loader::Spec;
 use crate::ops;
@@ -416,6 +417,10 @@ impl<'s> Resolver<'s> {
 
     // ---------- modules ----------
     fn module(&mut self, m: &'s Module) -> usize {
+        deeper(|| self.module_body(m))
+    }
+
+    fn module_body(&mut self, m: &'s Module) -> usize {
         let index = self.modules.len();
         self.modules.push(ResolvedModule { scope: Scope::default(), parameter_free: true });
         let outer = std::mem::replace(&mut self.module, index);
@@ -964,6 +969,10 @@ impl<'s> Resolver<'s> {
     }
 
     fn expr(&mut self, e: &'s Expr) {
+        deeper(|| self.expr_kind(e))
+    }
+
+    fn expr_kind(&mut self, e: &'s Expr) {
         use ExprKind::*;
         match &e.kind {
             Number(_) | Str(_) => {}
@@ -1183,7 +1192,7 @@ impl<'s> Resolver<'s> {
         // `@` in a step stands for the right-hand side of the previous step's equation.
         let mut chain = false;
         for s in steps {
-            chain = self.step(s, level, chain);
+            chain = deeper(|| self.step(s, level, chain));
         }
         self.proof_levels.pop();
         self.scopes.truncate(depth);
@@ -1284,14 +1293,19 @@ fn is_step_name(s: &str) -> bool {
     s.starts_with('<') && s.ends_with(|c: char| c.is_alphanumeric() || c == '_')
 }
 
+/// Parentheses have no node of their own in SANY.
+pub(crate) fn strip_parens(mut e: &Expr) -> &Expr {
+    while let ExprKind::Paren(x) = &e.kind {
+        e = x;
+    }
+    e
+}
+
 /// Whether SANY represents the expression as an operator application, which is everything but
 /// literals and `LET`. Undefined names are reported anyway.
 pub(crate) fn applies_operator(e: &Expr) -> bool {
-    match &e.kind {
-        ExprKind::Number(_) | ExprKind::Str(_) | ExprKind::At | ExprKind::Let { .. } | ExprKind::Label { .. } => false,
-        ExprKind::Paren(x) => applies_operator(x),
-        _ => true,
-    }
+    use ExprKind::*;
+    !matches!(strip_parens(e).kind, Number(_) | Str(_) | At | Let { .. } | Label { .. })
 }
 
 fn is_module_parameter(k: SymbolKind) -> bool {

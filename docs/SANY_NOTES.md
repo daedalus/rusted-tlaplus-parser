@@ -36,6 +36,8 @@ before the label must satisfy `prec(stackOp, lastOp)`, otherwise the label would
 - An infix/postfix operator symbol (or `-.`) is a valid operand; a bare prefix operator is not,
   but prefix operators are accepted as operator *arguments* (`F(DOMAIN, 1)`).
 - Unicode: only the operator synonyms in `Operators.java` (generated into `src/unicode.rs`).
+- Nesting is limited to 3,000 levels. SANY has no fixed limit, but its stack overflows between 500
+  and 3,000 levels with the default Java settings, depending on the construct.
 - Proof keywords (`BY`, `QED`, `NEW`, `STATE`, `LAMBDA`, ...) are reserved.
 
 ## Names and modules (`semantic/Generator.java`, `SymbolTable.java`, `Context.java`, `modanalyzer/`)

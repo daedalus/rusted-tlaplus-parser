@@ -3,6 +3,7 @@
 //! Every [`Expr`], [`Unit`], [`Module`], [`Step`] and [`Name`] carries the [`Span`] of source text
 //! it was parsed from. `==` on these types compares structure only and ignores spans, so a module
 //! equals its reparsed pretty-print.
+use crate::deep::{self, deeper};
 use std::fmt::{self, Debug, Display, Formatter};
 use std::ops::Deref;
 
@@ -13,6 +14,29 @@ pub struct Pos {
     pub offset: usize,
     pub line: usize,
     pub col: usize,
+}
+
+/// `Clone` and `Debug` as derived, for the types that contain themselves.
+macro_rules! clone_and_debug {
+    ($($type:ident { $($field:ident),* })*) => {$(
+        impl Clone for $type {
+            fn clone(&self) -> Self {
+                deeper(|| $type { $($field: self.$field.clone()),* })
+            }
+        }
+
+        impl Debug for $type {
+            fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+                deep::debug(self, f, |f| f.debug_struct(stringify!($type))$(.field(stringify!($field), &self.$field))*.finish())
+            }
+        }
+    )*};
+}
+
+clone_and_debug! {
+    Module { name, extends, units, span }
+    Step { level, label, kind, proof, span }
+    Expr { kind, span }
 }
 
 impl Display for Pos {
@@ -92,7 +116,6 @@ impl Debug for Name {
     }
 }
 
-#[derive(Debug, Clone)]
 pub struct Module {
     pub name: Name,
     pub extends: Vec<Name>,
@@ -103,7 +126,9 @@ pub struct Module {
 
 impl PartialEq for Module {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.extends == other.extends && self.units == other.units
+        deeper(|| {
+            self.name == other.name && self.extends == other.extends && self.units == other.units
+        })
     }
 }
 
@@ -188,7 +213,6 @@ pub enum Proof {
 
 /// A numbered proof step `<level>label. kind [proof]`. `level` is a number, `*` or `+`.
 /// The span covers the header, the step and its proof.
-#[derive(Debug, Clone)]
 pub struct Step {
     pub level: String,
     pub label: Option<String>,
@@ -199,7 +223,9 @@ pub struct Step {
 
 impl PartialEq for Step {
     fn eq(&self, other: &Self) -> bool {
-        self.level == other.level && self.label == other.label && self.kind == other.kind && self.proof == other.proof
+        deeper(|| {
+            self.level == other.level && self.label == other.label && self.kind == other.kind && self.proof == other.proof
+        })
     }
 }
 
@@ -278,7 +304,6 @@ pub struct CaseArm {
     pub body: Expr,
 }
 
-#[derive(Debug, Clone)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
@@ -286,7 +311,7 @@ pub struct Expr {
 
 impl PartialEq for Expr {
     fn eq(&self, other: &Self) -> bool {
-        self.kind == other.kind
+        deeper(|| self.kind == other.kind)
     }
 }
 
@@ -375,6 +400,12 @@ impl Display for Segment {
 
 impl Display for Expr {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        deep::display(self, f, |f| self.print(f))
+    }
+}
+
+impl Expr {
+    fn print(&self, f: &mut Formatter) -> fmt::Result {
         use ExprKind::*;
         match &self.kind {
             Ident(s) | Number(s) => write!(f, "{s}"),
@@ -552,6 +583,12 @@ impl Display for Unit {
 
 impl Display for Module {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        deep::display(self, f, |f| self.print(f))
+    }
+}
+
+impl Module {
+    fn print(&self, f: &mut Formatter) -> fmt::Result {
         writeln!(f, "---- MODULE {} ----", self.name)?;
         if !self.extends.is_empty() {
             writeln!(f, "EXTENDS {}", join(&self.extends, ", "))?;
@@ -614,6 +651,12 @@ impl Display for Assume {
 
 impl Display for Step {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        deep::display(self, f, |f| self.print(f))
+    }
+}
+
+impl Step {
+    fn print(&self, f: &mut Formatter) -> fmt::Result {
         write!(f, "<{}>{}. ", self.level, self.label.as_deref().unwrap_or(""))?;
         match &self.kind {
             StepKind::Qed => write!(f, "QED")?,
