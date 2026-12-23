@@ -176,3 +176,20 @@ fn selectors_through_instances() {
     with("J == INSTANCE I WITH k <- x\na == J!n(x')!2'", &[ArgumentLevel]);
     with("J(k) == INSTANCE I\na == J(x)!n(1)!1'\nb == J(x)!n(1)!2'", &[]);
 }
+
+/// What a definition binds itself must not be passed on to the definitions that use it: that made
+/// the time and memory for a chain of definitions quadratic.
+#[test]
+fn long_chain_of_definitions() {
+    let mut src = String::from("---- MODULE M ----\nVARIABLE x\nd0(a) == a\n");
+    for i in 1..4000 {
+        src += &format!("d{i}(a) == \\A c \\in a : c = d{}(a) /\\ x = c\n", i - 1);
+    }
+    src += "====\n";
+    let spec = Loader::new().load_source(&src).unwrap();
+    let names = resolve(&spec);
+    let start = std::time::Instant::now();
+    let levels = check_levels(&spec, &names);
+    assert!(levels.diagnostics.is_empty());
+    assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
+}

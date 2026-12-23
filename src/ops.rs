@@ -92,6 +92,11 @@ pub static PREFIX: &[Row] = &[
 pub static POSTFIX: &[Row] = &[(&["'", "^+", "^*", "^#"], 15, 15, false)];
 
 fn lookup(table: &'static [Row], s: &str) -> Option<OpInfo> {
+    // Rule out the most frequent tokens first. Operators that are words are in capitals.
+    let word = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    if s.starts_with(word) || matches!(s, "(" | ")" | "{" | "}" | "[" | "]" | "," | ":" | "==") {
+        return None;
+    }
     table.iter().find(|r| r.0.contains(&s)).map(|r| OpInfo {
         canon: r.0[0],
         lo: r.1,

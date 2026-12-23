@@ -7,18 +7,27 @@
 use crate::ast::*;
 use crate::deep::deeper;
 use crate::diag::{Code, Diagnostic};
+use crate::hash::{Map, Set};
 use crate::loader::Spec;
 use crate::ops;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 mod labels;
 use labels::{Body, Found, Goal, Label, LabelScope, Selection, path};
 
 /// A place in a [`Spec`]; `file` indexes [`Spec::files`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Location {
     pub file: usize,
     pub span: Span,
+}
+
+impl Hash for Location {
+    /// The offsets determine the rest of the span.
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self.file, self.span.start.offset, self.span.end.offset).hash(state)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -116,10 +125,10 @@ pub(crate) enum Target {
 #[derive(Debug, Clone, Default)]
 pub struct Resolution {
     symbols: Vec<Symbol>,
-    refs: HashMap<Location, SymbolId>,
-    instances: HashMap<Location, Vec<(SymbolId, Substitution)>>,
-    module_symbols: HashMap<Location, Vec<SymbolId>>,
-    selected: HashMap<Location, Selected>,
+    refs: Map<Location, SymbolId>,
+    instances: Map<Location, Vec<(SymbolId, Substitution)>>,
+    module_symbols: Map<Location, Vec<SymbolId>>,
+    selected: Map<Location, Selected>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -186,13 +195,13 @@ pub fn resolve(spec: &Spec) -> Resolution {
         let_depth: 0,
         pending: Vec::new(),
         proof_levels: Vec::new(),
-        not_expressions: HashMap::new(),
-        define_steps: HashSet::new(),
-        bodies: HashMap::new(),
-        lets: HashMap::new(),
+        not_expressions: Map::default(),
+        define_steps: Set::default(),
+        bodies: Map::default(),
+        lets: Map::default(),
         labels: Vec::new(),
         label_scopes: Vec::new(),
-        selections: HashMap::new(),
+        selections: Map::default(),
         goals: Vec::new(),
         goal: None,
         goal_after_new: false,
@@ -285,17 +294,17 @@ struct Resolver<'s> {
     pending: Vec<Pending>,
     proof_levels: Vec<i64>,
     /// Theorems and steps that do not stand for an expression, and why.
-    not_expressions: HashMap<SymbolId, Code>,
+    not_expressions: Map<SymbolId, Code>,
     /// `DEFINE` steps, which may appear after `DEF`.
-    define_steps: HashSet<SymbolId>,
+    define_steps: Set<SymbolId>,
     /// What each operator, theorem and step stands for.
-    bodies: HashMap<SymbolId, Body<'s>>,
+    bodies: Map<SymbolId, Body<'s>>,
     /// The names defined by each `LET` expression.
-    lets: HashMap<Location, HashMap<String, SymbolId>>,
+    lets: Map<Location, HashMap<String, SymbolId>>,
     labels: Vec<Label<'s>>,
     label_scopes: Vec<LabelScope>,
     /// What each qualified name with selectors stands for.
-    selections: HashMap<Location, Selection<'s>>,
+    selections: Map<Location, Selection<'s>>,
     goals: Vec<Goal>,
     /// The goal whose `ASSUME` is being resolved, and whether a `NEW` was seen in it.
     goal: Option<usize>,
@@ -653,7 +662,7 @@ impl<'s> Resolver<'s> {
             inst.subs.iter().for_each(|(_, e)| self.lenient_arg(e));
             return None;
         };
-        let mut chosen: HashMap<SymbolId, Substitution> = HashMap::new();
+        let mut chosen: Map<SymbolId, Substitution> = Map::default();
         for (i, (target, value)) in inst.subs.iter().enumerate() {
             let found = self.modules[module].scope.by_name.get(ops::canonical(target)).copied();
             let Some(id) = found.filter(|id| is_module_parameter(self.sym(*id).kind)) else {

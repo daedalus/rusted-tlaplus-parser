@@ -10,11 +10,11 @@
 use crate::ast::*;
 use crate::deep::deeper;
 use crate::diag::{Code, Diagnostic};
+use crate::hash::{Map, Set};
 use crate::loader::Spec;
 use crate::resolve::{
     applies_operator, strip_parens, Location, Resolution, Selected, SelectedParam, Substitution, SymbolId, SymbolKind, Target,
 };
-use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
 
@@ -46,8 +46,8 @@ impl Display for Level {
 
 #[derive(Debug, Clone, Default)]
 pub struct Levels {
-    exprs: HashMap<Location, Level>,
-    symbols: HashMap<SymbolId, Level>,
+    exprs: Map<Location, Level>,
+    symbols: Map<SymbolId, Level>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -70,7 +70,7 @@ impl Levels {
 
 /// Checks the levels in a specification whose names were resolved without errors.
 pub fn check_levels(spec: &Spec, names: &Resolution) -> Levels {
-    let mut copies: HashMap<Location, Vec<SymbolId>> = HashMap::new();
+    let mut copies: Map<Location, Vec<SymbolId>> = Map::default();
     for id in names.symbol_ids() {
         let s = names.symbol(id);
         if let (Some(_), Some(unit)) = (s.instance_of, s.declared) {
@@ -87,16 +87,16 @@ pub fn check_levels(spec: &Spec, names: &Resolution) -> Levels {
         names,
         file: 0,
         out: Levels::default(),
-        seen: HashSet::new(),
-        defs: HashMap::new(),
-        recursive: HashSet::new(),
+        seen: Set::default(),
+        defs: Map::default(),
+        recursive: Set::default(),
         copies,
-        modules: HashMap::new(),
+        modules: Map::default(),
         selected: selected.map(|at| (*at, None)).collect(),
-        instances: HashMap::new(),
+        instances: Map::default(),
         at: Vec::new(),
         functions: Vec::new(),
-        steps: HashMap::new(),
+        steps: Map::default(),
     };
     for (i, f) in spec.files.iter().enumerate() {
         c.file = i;
@@ -117,16 +117,16 @@ struct Info {
     ok: bool,
     level: Level,
     /// Parameters whose level contributes to the level of the expression.
-    level_params: HashSet<SymbolId>,
+    level_params: Set<SymbolId>,
     /// The highest level that may be substituted for a parameter.
-    limits: HashMap<SymbolId, Level>,
+    limits: Map<SymbolId, Level>,
     /// An operator substituted for the parameter must accept an argument of this level here.
-    arg_limits: HashMap<Position, Level>,
+    arg_limits: Map<Position, Level>,
     /// The parameter `.1` occurs in an argument at this position of another parameter.
-    arg_params: HashSet<(Position, SymbolId)>,
-    all_params: HashSet<SymbolId>,
+    arg_params: Set<(Position, SymbolId)>,
+    all_params: Set<SymbolId>,
     /// Parameters that occur where equals cannot be replaced by equals, e.g. `x` in `x'`.
-    non_leibniz: HashSet<SymbolId>,
+    non_leibniz: Set<SymbolId>,
 }
 
 impl Default for Info {
@@ -134,12 +134,12 @@ impl Default for Info {
         Info {
             ok: true,
             level: Constant,
-            level_params: HashSet::new(),
-            limits: HashMap::new(),
-            arg_limits: HashMap::new(),
-            arg_params: HashSet::new(),
-            all_params: HashSet::new(),
-            non_leibniz: HashSet::new(),
+            level_params: Set::default(),
+            limits: Map::default(),
+            arg_limits: Map::default(),
+            arg_params: Set::default(),
+            all_params: Set::default(),
+            non_leibniz: Set::default(),
         }
     }
 }
@@ -277,7 +277,7 @@ struct Arg {
     span: Span,
 }
 
-type Substitutions = HashMap<SymbolId, Arg>;
+type Substitutions = Map<SymbolId, Arg>;
 
 struct ModuleInfo {
     constraints: Info,
@@ -292,23 +292,23 @@ struct Checker<'s> {
     file: usize,
     out: Levels,
     /// Diagnostics already reported; recursive definitions are checked repeatedly.
-    seen: HashSet<(Location, Code)>,
-    defs: HashMap<SymbolId, Arc<Def>>,
-    recursive: HashSet<SymbolId>,
+    seen: Set<(Location, Code)>,
+    defs: Map<SymbolId, Arc<Def>>,
+    recursive: Set<SymbolId>,
     /// The symbols made by each `INSTANCE` unit.
-    copies: HashMap<Location, Vec<SymbolId>>,
+    copies: Map<Location, Vec<SymbolId>>,
     /// By the place of the module's name.
-    modules: HashMap<Location, Arc<ModuleInfo>>,
+    modules: Map<Location, Arc<ModuleInfo>>,
     /// The expressions that selectors pick, once they are checked.
-    selected: HashMap<Location, Option<Info>>,
+    selected: Map<Location, Option<Info>>,
     /// The substitutions of each `INSTANCE` unit, and whether its module is constant.
-    instances: HashMap<Location, Arc<(Substitutions, bool)>>,
+    instances: Map<Location, Arc<(Substitutions, bool)>>,
     /// What `@` stands for, innermost last.
     at: Vec<Info>,
     /// Functions whose own definition is being checked, where they act as bound variables.
     functions: Vec<SymbolId>,
     /// Level of what each proof step states.
-    steps: HashMap<Location, Level>,
+    steps: Map<Location, Level>,
 }
 
 const ANY: (Level, bool) = (Temporal, true);
@@ -420,9 +420,6 @@ impl<'s> Checker<'s> {
             }
             out.constrain(&a.info);
         }
-        // Bound variables are constants, so constraints on them always hold.
-        out.remove_params(bound);
-        out.arg_params.retain(|(_, p)| !bound.contains(p));
         for r in ranges {
             out.level = out.level.max(r.info.level);
             out.level_params.extend(&r.info.level_params);
@@ -475,6 +472,10 @@ impl<'s> Checker<'s> {
                 },
             }
         }
+        // Bound variables are constants, so constraints on them always hold. This comes last because the steps
+        // above add constraints; any left over would reach all users of the definition.
+        out.remove_params(bound);
+        out.arg_params.retain(|(_, p)| !bound.contains(p));
         out
     }
 
@@ -774,7 +775,7 @@ impl<'s> Checker<'s> {
             }
             Let { defs, body } => self.let_in(defs, body),
             AssumeProve { assumes, goal } => self.assume_prove(assumes, goal),
-            Label { body, .. } => Info { non_leibniz: HashSet::new(), ..self.expr(body) },
+            Label { body, .. } => Info { non_leibniz: Set::default(), ..self.expr(body) },
             Lambda { body, .. } => self.expr(body), // reported during name resolution
         }
     }
@@ -956,7 +957,7 @@ impl<'s> Checker<'s> {
 
     /// The number of units, starting with the first, that belong to one recursive section.
     fn recursive_section(&self, units: &[Unit]) -> usize {
-        let mut pending: HashSet<SymbolId> = HashSet::new();
+        let mut pending: Set<SymbolId> = Set::default();
         for (i, u) in units.iter().enumerate() {
             pending.extend(self.declared_recursive(u));
             self.defined(u).iter().for_each(|id| {
@@ -1100,7 +1101,7 @@ impl<'s> Checker<'s> {
 
     fn instance(&mut self, unit: Span, params: &[(SymbolId, usize)], inst: &Instance) -> Info {
         let Some(module) = self.find_module(&inst.module) else { return Info::default() };
-        let mut subs = Substitutions::new();
+        let mut subs = Substitutions::default();
         for (param, how) in self.names.substitutions(self.file, unit).unwrap_or_default() {
             let arity = self.names.symbol(*param).params.len();
             let arg = match how {
@@ -1361,7 +1362,7 @@ fn apply_param(id: SymbolId, level: Level, args: &[Arg]) -> Info {
 
 fn operator_value(op: Operator, span: Span) -> Arg {
     let info = match &op {
-        Operator::Def(def) => Info { non_leibniz: HashSet::new(), ..def.info.clone() },
+        Operator::Def(def) => Info { non_leibniz: Set::default(), ..def.info.clone() },
         Operator::Param { id, level, .. } => apply_param(*id, *level, &[]),
     };
     Arg { info, operator: Some(op), span }

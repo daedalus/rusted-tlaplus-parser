@@ -2,6 +2,7 @@
 pub mod ast;
 mod deep;
 pub mod diag;
+mod hash;
 pub mod levels;
 pub mod lexer;
 pub mod loader;
