@@ -8,7 +8,7 @@
 //! Dropping a tree is recursive too and cannot be redirected like this, but takes less than 500
 //! bytes a level: [`MAX_NESTING`] keeps it within 2 MiB.
 use std::cell::Cell;
-use std::fmt::{self, Debug, Display, Formatter, Write};
+use std::fmt::{self, Debug, Formatter, Write};
 
 /// The parser rejects input nested deeper than this. With the default Java settings SANY overflows
 /// its stack before that.
@@ -66,18 +66,8 @@ pub(crate) fn deeper<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     }
 }
 
-/// Prints `value` with `here`, its implementation of `Display`, with enough stack. A `Formatter`
+/// Prints `value` with `here`, its implementation of `Debug`, with enough stack. A `Formatter`
 /// cannot be used from another thread, so a new stack starts with a string of its own.
-pub(crate) fn display<T: Display + Sync>(
-    value: &T, f: &mut Formatter, here: impl FnOnce(&mut Formatter) -> fmt::Result,
-) -> fmt::Result {
-    match Entered::new() {
-        Some(_entered) => here(f),
-        None => f.write_str(&on_new_stack(|| value.to_string())),
-    }
-}
-
-/// The same for `Debug`.
 pub(crate) fn debug<T: Debug + Sync>(
     value: &T, f: &mut Formatter, here: impl FnOnce(&mut Formatter) -> fmt::Result,
 ) -> fmt::Result {

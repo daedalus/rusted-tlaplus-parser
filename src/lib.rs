@@ -7,6 +7,7 @@ pub mod lexer;
 pub mod loader;
 pub mod ops;
 pub mod parser;
+mod print;
 pub mod resolve;
 pub mod unicode;
 pub mod visit;

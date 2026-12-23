@@ -12,7 +12,8 @@ The crate exposes two entry points:
   SANY behaviour to mirror (see [SANY compatibility](#sany-compatibility)).
 
 The AST is defined in `src/ast.rs` and implements `Display`, so any parsed module
-pretty-prints back to the same TLA+ text.
+pretty-prints back to the same TLA+ text. `/\` and `\/` lists are printed
+on several aligned lines, so to print an expression as part of other text, start it in the first column.
 
 Input nested more than `MAX_NESTING` (3,000) levels deep is rejected with an error. Up to there,
 the parser, the checks, and printing, cloning, comparing and dropping the AST work on a thread with
