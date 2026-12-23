@@ -138,10 +138,11 @@ assert_eq!(levels.diagnostics[0].to_string(),
 The crate ships a small CLI (the default binary):
 
 ```
-rusted-tlaplus-parser [--ast|--fmt|--check] [--sany-2024] [-I dir]... <file.tla | ->
+rusted-tlaplus-parser [--ast|--ast-compact|--fmt|--check] [--sany-2024] [-I dir]... <file.tla | ->
 ```
 
-- `--ast` prints the parsed AST (Debug format).
+- `--ast` prints the parsed AST (Debug format), indented.
+- `--ast-compact` prints the same on a single line, which is much smaller for deeply nested input.
 - `--fmt` pretty-prints the parsed module.
 - `--check` also loads the imported modules and checks names and levels; `-I` adds a library directory.
 - `--sany-2024` mirrors SANY ≤ 2.19 instead of the current SANY (see below).

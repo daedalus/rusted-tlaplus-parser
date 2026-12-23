@@ -1,7 +1,7 @@
 use rusted_tlaplus_parser::{check_levels, parse_module_with, resolve, Diagnostic, Dialect, Loader, UnitKind};
 use std::io::Read;
 
-const USAGE: &str = "usage: rusted-tlaplus-parser [--ast|--fmt|--check] [--sany-2024] [-I dir]... <file.tla | ->";
+const USAGE: &str = "usage: rusted-tlaplus-parser [--ast|--ast-compact|--fmt|--check] [--sany-2024] [-I dir]... <file.tla | ->";
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -14,7 +14,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--ast" | "--fmt" | "--check" => mode = a,
+            "--ast" | "--ast-compact" | "--fmt" | "--check" => mode = a,
             "--sany-2024" => dialect = Dialect::Sany2024,
             "-I" => dirs.push(args.next().unwrap_or_else(|| usage())),
             _ if path.is_none() && (a == "-" || !a.starts_with('-')) => path = Some(a),
@@ -34,6 +34,7 @@ fn main() {
     match parse_module_with(&src, dialect) {
         Ok(m) => match mode.as_str() {
             "--ast" => println!("{m:#?}"),
+            "--ast-compact" => println!("{m:?}"),
             "--fmt" => println!("{m}"),
             _ => {
                 let is_def = |k: &UnitKind| matches!(k, UnitKind::OpDef { .. } | UnitKind::FnDef { .. });
