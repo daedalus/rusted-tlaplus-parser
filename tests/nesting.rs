@@ -100,3 +100,12 @@ fn debug_output_is_as_derived() {
     let innermost = text.lines().find(|l| l.contains("Ident(")).unwrap();
     assert_eq!(innermost.find("kind"), Some(4 + 100 * 8));
 }
+
+#[test]
+fn indented_debug_output_is_fast() {
+    let n = 1000;
+    let deep = parse_expression(&format!("{}a{}", "(".repeat(n), ")".repeat(n))).unwrap();
+    let text = format!("{deep:#?}");
+    // Two opening lines and three closing ones for each pair of parentheses, and 6 for `a`.
+    assert_eq!(text.lines().count(), 5 * n + 6);
+}
