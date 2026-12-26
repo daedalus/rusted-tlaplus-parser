@@ -1,5 +1,7 @@
 # rusted-tlaplus-parser
 
+I, Darío Clavijo can only take credit for prompting several LLMs to make this piece of work.
+
 A dependency-free TLA+ parser in Rust, following the grammar from Leslie Lamport's
 *Specifying Systems*, chapter 15.
 
